@@ -233,6 +233,7 @@ class HestonModel(BaseBenchmarkModel):
 
     def calibrate(self, slices, x0=(0.04, 1.5, 0.05, 0.8, -0.6)):
         t0 = time.perf_counter()
+        self.maturities = [sl.T for sl in slices]
         ivv = _target_ivs_and_vegas(slices)
 
         def residuals(p):
@@ -247,6 +248,29 @@ class HestonModel(BaseBenchmarkModel):
         self.p = dict(zip(self.names, res.x))
         self.calib_time = time.perf_counter() - t0
         return self
+
+    def sample_paths(self, n_paths: int = 60_000, steps_per_year: int = 200, seed: int = 2026):
+        """Simule (S_paths, a_paths) de forme (N + 1, n_paths) sous le modèle Heston calibré."""
+        rng = np.random.default_rng(seed)
+        p = self.p
+        S = np.full(n_paths, S0, dtype=float)
+        V = np.full(n_paths, float(p["v0"]), dtype=float)
+        rows_S, rows_a, t_prev = [S.copy()], [np.sqrt(np.maximum(V, 1e-8))], 0.0
+        sq = np.sqrt(1.0 - p["rho"] ** 2)
+        for T in self.maturities:
+            n = max(1, int(round((T - t_prev) * steps_per_year)))
+            dt = (T - t_prev) / n
+            sqrt_dt = np.sqrt(dt)
+            for _ in range(n):
+                z1, z2 = rng.standard_normal((2, n_paths))
+                v_pos = np.maximum(V, 0.0)
+                sv = np.sqrt(v_pos)
+                S = S * np.exp(-0.5 * v_pos * dt + sv * sqrt_dt * z1)
+                V = V + p["kappa"] * (p["theta"] - v_pos) * dt + p["xi"] * sv * sqrt_dt * (p["rho"] * z1 + sq * z2)
+            rows_S.append(S.copy())
+            rows_a.append(np.sqrt(np.maximum(V, 1e-8)))
+            t_prev = float(T)
+        return np.vstack(rows_S), np.vstack(rows_a)
 
     def call_prices(self, T, strikes):
         return heston_calls(S0, np.asarray(strikes, float), T, **self.p)
@@ -292,14 +316,15 @@ class Bergomi1FModel(BaseBenchmarkModel):
         z = rng.standard_normal((2, len(self.times) - 1, half))
         self.Z = np.concatenate([z, -z], axis=2)
 
-    def simulate(self, omega, k, rho, xis):
-        """Chemins de S aux dates self.times (shape (n_times, n_paths)), martingale corrigée."""
+    def simulate(self, omega, k, rho, xis, return_vols: bool = False):
+        """Chemins de S (et optionnellement de vol instantanée a = sqrt(v)) aux dates self.times."""
         dts = np.diff(self.times)
         xi_curve = np.array([xis[np.searchsorted(self.maturities, t, side="right") if t < self.maturities[-1] else -1]
                              for t in self.times[:-1]])
         X = np.zeros(self.Z.shape[2])
         logS = np.zeros_like(X)
         out = [np.full_like(X, S0)]
+        vols = [np.full_like(X, np.sqrt(max(float(xis[0]), 1e-10)))] if return_vols else None
         sq = np.sqrt(1 - rho ** 2)
         for n, dt in enumerate(dts):
             t = self.times[n]
@@ -311,9 +336,29 @@ class Bergomi1FModel(BaseBenchmarkModel):
             X = np.exp(-k * dt) * X + np.sqrt((1 - np.exp(-2 * k * dt)) / (2 * k * dt)) * dB
             S = S0 * np.exp(logS)
             out.append(S)
+            if return_vols:
+                t_next = self.times[n + 1]
+                var_next = (1 - np.exp(-2 * k * t_next)) / (2 * k)
+                xi_next = xis[np.searchsorted(self.maturities, t_next, side="right") if t_next < self.maturities[-1] else -1]
+                v_next = xi_next * np.exp(omega * X - 0.5 * omega ** 2 * var_next)
+                vols.append(np.sqrt(np.maximum(v_next, 1e-10)))
         paths = np.array(out)
         paths *= S0 / paths.mean(axis=1, keepdims=True)
+        if return_vols:
+            return paths, np.array(vols)
         return paths
+
+    def sample_paths(self, n_paths: int = 60_000, seed: int = 2026):
+        """Simule (S_paths, a_paths) de forme (N + 1, n_paths) sous le modèle Bergomi 1F calibré."""
+        old_n, old_seed, old_Z = self.n_paths, self.seed, self.Z
+        try:
+            self.n_paths, self.seed = n_paths, seed
+            self._setup(self.maturities)
+            paths, vols = self.simulate(self.omega, self.k, self.rho, self.xis, return_vols=True)
+            idx = [0] + self.mat_idx
+            return paths[idx], vols[idx]
+        finally:
+            self.n_paths, self.seed, self.Z = old_n, old_seed, old_Z
 
     def calibrate(self, slices, x0=None):
         t0 = time.perf_counter()

@@ -30,7 +30,7 @@ from typing import Dict, List
 
 import numpy as np
 
-from models.benchmarks import BENCHMARKS, bs_vega
+from models.benchmarks import BENCHMARKS, RoughBergomiModel, bs_vega
 from marketdata.market_data import ALL_DATASETS, HESTON_TRUE, S0, Dataset, load_dataset, strikes_from_density, heston_calls
 from msb.msb_common import SABRGrid, SABRParams, bs_call_price, implied_vol_call
 from msb.msb_pricing import MSBModel, glue_models
@@ -147,31 +147,82 @@ def _eval_D_double(ds: Dataset, S_paths: np.ndarray, a_paths: np.ndarray):
     return D2, elapsed, e1_double, e2_entry
 
 
+def _eval_D_calibrated_prior(ds: Dataset, h_model, b_model, n_paths: int = 60_000):
+    """Sélectionne le meilleur prior (Heston vs Bergomi 1F) par RMSE in-sample et calibre D dessus."""
+    def _mean_in_rmse(m):
+        errs = [
+            iv_error_stats(ivs(m.call_prices(sl.T, sl.strikes), sl.strikes, sl.T), ds.target_ivs(i))["rmse_bp"]
+            for i, sl in enumerate(ds.slices)
+        ]
+        return float(np.mean(errs))
+
+    candidates = [("Heston", h_model), ("Bergomi 1F", b_model)]
+    best_name, best_model = min(candidates, key=lambda kv: _mean_in_rmse(kv[1]))
+
+    t0 = time.perf_counter()
+    S_paths, a_paths = best_model.sample_paths(n_paths=n_paths, seed=2026)
+    prior_p = replace(ds.prior, a0=float(a_paths[0, 0]), T=ds.maturities[-1])
+    D_star = DualMCSolver(prior_p, ds.slices, ds.s_grid, ds.a_grid, S_paths=S_paths, a_paths=a_paths)
+    D_star.calibrate(max_iter=80, verbose=False)
+    elapsed = time.perf_counter() - t0 + float(best_model.calib_time)
+    diag = D_star.compute_diagnostics()
+    entry = {
+        **model_report(ds, D_star.call_prices, D_star.forward_start),
+        "time": elapsed,
+        "n_params": len(D_star.x),
+        "kl": diag["dual_value"],
+        "ess": diag["ess_ratio"],
+        "prior_used": best_name,
+    }
+    return best_name, diag, entry
+
+
 def ensure_method_D(res: Dict[str, Dict], save: bool = True) -> Dict[str, Dict]:
     """
-    Complète instantanément (~0.5 s / jeu) les résultats existants (.pkl) avec la méthode D
-    (DualMCSolver) dans E1 (1 et 2 maturités) et E2 (MSB (D)), sans recalculer les EDP A/A2/B.
+    Complète rapidement les résultats existants (.pkl) avec :
+      - ``D`` dans E1 (1 et 2 maturités) et ``MSB (D)`` dans E2 (prior SABR),
+      - ``MSB (D*)`` dans E2 (meilleur prior pré-calibré entre Heston et Bergomi 1F).
     """
     for name, r in res.items():
         need_e1_1 = "E1" in r and "D" not in r["E1"].get("single", {})
         need_e1_2 = "E1" in r and "D" not in r["E1"].get("double", {})
-        need_e2 = "E2" in r and "MSB (D)" not in r["E2"]
-        if not (need_e1_1 or need_e1_2 or need_e2):
+        need_e2_d = "E2" in r and "MSB (D)" not in r["E2"]
+        need_e2_ds = "E2" in r and "MSB (D*)" not in r["E2"]
+        need_e2_rb = "E2" in r and "Rough Bergomi" not in r["E2"]
+        if not (need_e1_1 or need_e1_2 or need_e2_d or need_e2_ds or need_e2_rb):
             continue
         ds = load_dataset(name)
-        S_paths, a_paths = simulate_sabr(ds.prior, ds.maturities)
-        if need_e1_1:
-            r["E1"]["single"]["D"] = _eval_D_single(ds, S_paths, a_paths)
-        if need_e1_2 or need_e2:
-            _, _, e1_d, e2_d = _eval_D_double(ds, S_paths, a_paths)
-            if need_e1_2:
-                r["E1"]["double"]["D"] = e1_d
-            if need_e2:
-                r["E2"]["MSB (D)"] = e2_d
+        if need_e1_1 or need_e1_2 or need_e2_d:
+            S_paths, a_paths = simulate_sabr(ds.prior, ds.maturities)
+            if need_e1_1:
+                r["E1"]["single"]["D"] = _eval_D_single(ds, S_paths, a_paths)
+            if need_e1_2 or need_e2_d:
+                _, _, e1_d, e2_d = _eval_D_double(ds, S_paths, a_paths)
+                if need_e1_2:
+                    r["E1"]["double"]["D"] = e1_d
+                if need_e2_d:
+                    r["E2"]["MSB (D)"] = e2_d
+        if need_e2_ds:
+            h_mod = BENCHMARKS["Heston"]().calibrate(ds.slices)
+            b_mod = BENCHMARKS["Bergomi1F"]().calibrate(ds.slices)
+            best_name, diag, e2_ds = _eval_D_calibrated_prior(ds, h_mod, b_mod)
+            r["E2"]["MSB (D*)"] = e2_ds
+            print(
+                f"  [D*] {name}: prior={best_name} | KL={diag['dual_value']:.4f} | ESS={diag['ess_ratio']:.1%}",
+                flush=True,
+            )
+        if need_e2_rb:
+            rb = RoughBergomiModel().calibrate(ds.slices)
+            r["E2"]["Rough Bergomi"] = {
+                **model_report(ds, rb.call_prices, rb.forward_start),
+                "time": rb.calib_time,
+                "n_params": rb.n_params,
+                "params": {"eta": rb.eta, "H": rb.H, "rho": rb.rho, "xi": list(rb.xis)},
+            }
+            print(f"  [rBergomi] {name}: H={rb.H:.3f}, eta={rb.eta:.2f}, rho={rb.rho:.2f} ({rb.calib_time:.1f} s)", flush=True)
         if save:
             os.makedirs(RESULTS, exist_ok=True)
             pickle.dump(r, open(os.path.join(RESULTS, f"{name}.pkl"), "wb"))
-        print(f"  [D] ajouté pour {name}", flush=True)
     return res
 
 
@@ -304,14 +355,19 @@ def run_E2(ds: Dataset, ctx: Dict) -> Dict:
         _, _, _, out["MSB (D)"] = _eval_D_double(ds, S_paths, a_paths)
     prior = MSBModel.prior(ctx["A2"].grid)
     out["Prior SABR"] = {**model_report(ds, prior.call_prices, prior.forward_start), "time": 0.0, "n_params": 4}
-    for key, cls in BENCHMARKS.items():
+    calibrated_bench = {}
+    for key, cls in {**BENCHMARKS, "rBergomi": RoughBergomiModel}.items():
         m = cls().calibrate(ds.slices)
+        calibrated_bench[key] = m
         out[m.name] = {**model_report(ds, m.call_prices, m.forward_start), "time": m.calib_time,
                        "n_params": m.n_params}
         if key == "Heston":
             out[m.name]["params"] = m.p
         if key == "Bergomi1F":
             out[m.name]["params"] = {"omega": m.omega, "k": m.k, "rho": m.rho, "xi": list(m.xis)}
+        if key == "rBergomi":
+            out[m.name]["params"] = {"eta": m.eta, "H": m.H, "rho": m.rho, "xi": list(m.xis)}
+    _, _, out["MSB (D*)"] = _eval_D_calibrated_prior(ds, calibrated_bench["Heston"], calibrated_bench["Bergomi1F"])
     if ds.name == "synth-heston":                       # vérité terrain connue pour les forward-start
         from models.benchmarks import HestonModel
         h = HestonModel()
@@ -413,12 +469,12 @@ def run_dataset(name: str, exps: List[str]) -> Dict:
 # ==============================================================================
 COLORS = {  # couleur fixe par méthode, dans toutes les figures
     "A2": "#257de0", "MSB (A2)": "#257de0", "A2 (joint)": "#257de0",
-    "D": "#c0392b", "MSB (D)": "#c0392b",
+    "D": "#c0392b", "MSB (D)": "#c0392b", "MSB (D*)": "#8e44ad",
     "C": "#f47230", "A": "#00b894", "A(T2) seul": "#00b894", "B": "#f2a600",
-    "Heston": "#ee7fac", "Bergomi 1F": "#008a17", "Black-Scholes": "#6a4ce2",
-    "A x2 (recollé)": "#ec4647", "Prior SABR": "#999999",
+    "Heston": "#ee7fac", "Bergomi 1F": "#008a17", "Rough Bergomi": "#34495e",
+    "Black-Scholes": "#6a4ce2", "A x2 (recollé)": "#ec4647", "Prior SABR": "#999999",
 }
-E2_MODELS = ["MSB (A2)", "MSB (D)", "Heston", "Bergomi 1F", "Black-Scholes", "Prior SABR"]
+E2_MODELS = ["MSB (A2)", "MSB (D)", "MSB (D*)", "Heston", "Bergomi 1F", "Rough Bergomi", "Black-Scholes", "Prior SABR"]
 E3_METHODS = ["A2 (joint)", "A(T2) seul", "A x2 (recollé)"]
 
 

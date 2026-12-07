@@ -1,12 +1,14 @@
-# Martingale Schrödinger Bridges — three algorithms, one problem
+# Martingale Schrödinger Bridges — four algorithms, one problem
 
-This note explains the three calibration algorithms in this folder, why each works and where each runs into trouble. It ties every result to the code.
+This note explains the calibration algorithms in this repository, why each works and where each runs into trouble. It ties every result to the code.
 
 | | File | Class | Solves |
 |---|---|---|---|
-| **A** | `msb/optimizer_A.py` | `DualHJBCalibrator` | dual on finitely many calls, Newton, PDE |
+| **A** | `msb/optimizer_A.py` | `DualHJBCalibrator` | dual on finitely many calls, Newton, PDE ($N=1$) |
+| **A2** | `msb/optimizer_2marginals.py` | `TwoMarginalCalibrator` | dual on finitely many calls, Newton, PDE ($N\ge 1$) |
 | **B** | `msb/optimizer_B.py` | `PicardSinkhornPDE` | alternating hedge / tilt (Sinkhorn), PDE |
 | **C** | `msb/optimizer.py` | `MartingaleSinkhorn` | alternating hedge / tilt (Sinkhorn), Monte Carlo |
+| **D** | `msb/optimizer_D.py` | `DualMCSolver` | **dual on finitely many calls, L-BFGS-B, Monte Carlo ($N\ge 1$)** |
 
 `msb/msb_common.py` holds the SABR prior, the PDE engine shared by A and B, and the Black–Scholes utilities. `tests/tests_universal.py` runs all three on the same market targets.
 
@@ -58,13 +60,14 @@ $D$ is concave. Its two first-order conditions are exactly the two constraints:
 
 In financial terms, $\Delta$ is a dynamic hedge. The optimal measure tilts the prior by a static payoff $f(S_T)$ and by a self-financing trading gain $\int\Delta\,dS$.
 
-**All three algorithms maximise this one dual.** They differ in three ways:
+**All four algorithms maximise this one dual.** They differ in four ways:
 
 | | how $f$ is parameterised | how $\Delta$ is found | optimiser | representation |
 |---|---|---|---|---|
-| **A** | $f = \sum_a \omega_a (S_T-K_a)^+$ (finite) | exactly, for each $\omega$ (HJB) | Newton on $\omega$ | PDE, continuous time |
+| **A / A2** | $f_i = \sum_a \omega_{i,a} (S_{T_i}-K_a)^+$ (finite) | exactly, for each $\omega$ (HJB) | Newton on $\omega$ | PDE, continuous time |
 | **B** | any function of $S_T$ | Picard step (as written) or exact HJB | coordinate ascent (Sinkhorn) | PDE, continuous time |
 | **C** | any function of each $S_{t_i}$ | Newton per $(s,a)$ cell | coordinate ascent (Sinkhorn) | Monte Carlo, dates $t_i$ only |
+| **D** | $f_i = \sum_a \omega_{i,a} (S_{T_i}-K_a)^+$ (finite) | polynomial basis in $(\ln S, \ln a)$ | L-BFGS-B on $(\omega, \theta)$ | Monte Carlo, dates $t_i$ only |
 
 **Gauge freedom.** Under any martingale measure,
 $(f + \alpha + \beta(S_T - S_0),\ \Delta - \beta)$ defines the same $P$, because $\beta(S_T-S_0) = \int\beta\,dS$. So the potentials are not unique. Compare measures (densities, prices) across algorithms, never potentials: A's $f$ ranges over hundreds while B's stays near zero, and they describe the same measure.
@@ -228,7 +231,40 @@ minus the covariance of the **unhedgeable** parts of the payoffs. This is exactl
 
 ---
 
-## 4. Numerical engine (`msb/msb_common.py`)
+## 4. Algorithm D — dual Monte Carlo on finitely many calls (`msb/optimizer_D.py`)
+
+### Idea (Guyon / Henry-Labordère)
+
+Algorithm C suffers from a systematic downward smile bias because it matches a **kernel-smoothed** density ($K_{\varepsilon_s} * w \approx \mu$): adding kernel variance $\varepsilon_s^2$ forces the discrete path weights to shrink their own variance, depressing OTM option prices.
+
+Algorithm D keeps the exact same Monte Carlo representation as C ($M$ simulated paths at dates $0 = t_0 < t_1 < \dots < t_N$, compatible with **any** prior $P^0$ such as SABR, Heston or Bergomi 1F), but switches to the **finite-call dual** of A / A2:
+
+* **Static potentials:** $f_i(S_{t_{i+1}}) = \sum_a \omega_{i,a}\,g_{i,a}(S_{t_{i+1}})$ with normalised call payoffs $g_{i,a}(S) = (S - K_a)^+/S_0$ (zero kernel smoothing in the objective).
+* **Dynamic hedge basis:** at $t_0$, $h_0$ is a scalar $\theta_0$; at each intermediate date $t_i$ ($i \ge 1$), $h_i(S_{t_i}, a_{t_i}; \theta_i)$ is parameterised on a standardised quadratic polynomial basis $[1, \tilde{x}, \tilde{y}, \tilde{x}^2-1, \tilde{x}\tilde{y}, \tilde{y}^2-1]$ in $(\ln S, \ln a)$.
+
+### Unconstrained convex dual & exact gradient
+
+Minimising the convex dual with tiny Tikhonov regularisation ($\lambda_{\text{reg}} = 10^{-8}$):
+
+$$
+J(\omega, \theta) = \ln\!\left(\frac{1}{M}\sum_{m=1}^M e^{-F_m(\omega,\theta)}\right) + \sum_{i,a} \omega_{i,a}\,\tilde{C}^{\text{tgt}}_{i,a} + \frac{\lambda_{\text{reg}}}{2}\left(\|\omega\|^2 + \|\theta\|^2\right),
+$$
+
+where $F_m = \sum_i \omega_i^\top g_i(S^m_{t_{i+1}}) + \sum_i h_i(S^m_{t_i}, a^m_{t_i}; \theta_i)\,\Delta S^m_i/S_0$, gives the exact Gibbs weights $w_m \propto e^{-F_m}$ and analytical gradients:
+
+$$
+\nabla_\omega J = \tilde{C}^{\text{tgt}} - \mathbb{E}_w[g] + \lambda_{\text{reg}}\,\omega, \qquad \nabla_\theta J = -\mathbb{E}_w[\phi \cdot \Delta S/S_0] + \lambda_{\text{reg}}\,\theta.
+$$
+
+Each `L-BFGS-B` step requires only two dense matrix-vector products, so multi-maturity calibration converges in seconds. At the optimum, $-J_{\text{unreg}}(\omega^*, \theta^*) = \mathrm{KL}(P^*|P^0)$.
+
+### Pre-calibrated prior (`D*`) vs uncalibrated prior (`D`)
+
+Because Monte Carlo reweighting cannot create paths in regions where $P^0$ has negligible mass, starting D from a generic SABR prior on extreme smiles (such as `spx` or `synth-heston`) lowers the ESS and degrades out-of-sample wings and forward-start prices. Running D on paths sampled from a **pre-calibrated stochastic volatility prior** (`Heston` or `Bergomi 1F`, denoted `MSB (D*)` in `experiments/Experiments.ipynb`) keeps the ESS high, minimises $\mathrm{KL}(P^*|P^0)$, and aligns out-of-sample and exotic prices with the continuous-time PDE reference `A2`.
+
+---
+
+## 5. Numerical engine (`msb/msb_common.py`)
 
 * **Grid.** Uniform grid in $(x, y) = (\ln S, \ln a)$, 161 × 48, shifted so that $(S_0, a_0)$ is a node. Time stepping is Crank–Nicolson with 4 Rannacher (implicit-Euler) start-up steps. $\mathcal L_0$ is implicit, with sparse LU factorisations cached.
 * **Exact discrete adjoint.** `forward()` is the transpose of `backward()`, so for any payoff $\sum q_T\,g$ equals the backward value of $g$ to machine precision. Densities and prices are therefore always consistent, and the prior matches Monte Carlo (ATM call 5.079 vs 5.092 ± MC noise).
@@ -242,21 +278,22 @@ minus the covariance of the **unhedgeable** parts of the payoffs. This is exactl
 
 ---
 
-## 5. Which one to use
+## 6. Which one to use
 
-| | Martingale property | Fits | Convergence | Cost per iteration | Path-dependent payoffs |
+| | Martingale property | Fits | Convergence | Cost per run | Path-dependent & $N>1$ |
 |---|---|---|---|---|---|
-| **A** | exact, continuous time | finitely many calls (market data) | quadratic (Newton) | ~2.5 s | no (PDE: European only, as coded) |
-| **B** | exact, continuous time | the whole density | linear (Sinkhorn), slow when hedgeable | ~0.2 s | no |
-| **C** | at the dates only ($N=1$: mean only) | the whole density (kernel-smoothed) | fast here, because its martingale step is almost empty | ~10 ms | **yes** (reweighted paths) |
+| **A / A2** | exact, continuous time | finitely many calls (market data) | quadratic (Newton) | 30–280 s | `A2` handles $N>1$ & forward-start |
+| **B** | exact, continuous time | the whole density | linear (Sinkhorn) | 30–75 s | no ($N=1$ only) |
+| **C** | at the dates only ($N=1$: mean only) | the whole density (kernel-smoothed) | fast, but kernel bias | 0.6–70 s | **yes** (reweighted paths) |
+| **D / D*** | at the dates only | finitely many calls (zero kernel bias) | quasi-Newton (`L-BFGS-B`) | **5–14 s** | **yes** (reweighted paths, any prior $P^0$) |
 
-* **For market calibration to quoted calls, use A.** It solves the true continuous-time problem and converges in a handful of Newton steps. Its dual value is the KL cost of the calibration.
-* B is the conceptual bridge: it is C in continuous time, and its fixed point is A's HJB.
-* C is the practical tool for multi-date path-dependent pricing, as long as its ESS stays healthy. Keep in mind that it only enforces the martingale property at the stored dates.
+* **For highest accuracy up to 2 maturities, use A / A2.** It solves the continuous-time HJB PDE without Monte Carlo sampling error.
+* **For multi-maturity ($N \ge 3$) or non-PDE priors (`Heston`, `Bergomi`, `rBergomi`), use D (ideally D* with a pre-calibrated prior).** It eliminates C's downward smile bias while keeping full Monte Carlo flexibility.
+* **B** is the conceptual bridge: it is C in continuous time, and its fixed point is A's HJB.
 
 ---
 
-## 6. The universal test (`tests/tests_universal.py`)
+## 7. The universal test (`tests/tests_universal.py`)
 
 One file runs every algorithm through the same interface:
 
@@ -281,7 +318,7 @@ python tests/tests_universal.py --iters B=300 --no-show
 
 `tests/tests_1martingale.py` is unchanged and still runs on its own.
 
-## 7. Results (`python tests/tests_universal.py --no-show`)
+## 8. Results (`python tests/tests_universal.py --no-show`)
 
 Prior: SABR (S0 = 100, a0 = 18%, ν = 0.35, ρ = −0.3), T = 0.5. "Max |IV err|" is measured on the 16 plotted strikes, 80–122.
 
