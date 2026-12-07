@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msb"
+version = "0.1.0"
+description = "Martingale Schrödinger Bridge (MSB) calibration — Dual HJB PDE, Sinkhorn PDE & Sinkhorn Monte Carlo"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "matplotlib>=3.7",
+]
+
+[tool.setuptools.packages.find]
+include = ["msb*"]
