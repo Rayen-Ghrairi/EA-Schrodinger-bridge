@@ -38,6 +38,7 @@ from msb.optimizer import MartingaleSinkhorn
 from msb.optimizer_2marginals import TwoMarginalCalibrator, calls_from_density
 from msb.optimizer_A import DualHJBCalibrator
 from msb.optimizer_B import PicardSinkhornPDE
+from msb.optimizer_D import DualMCSolver
 
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
 FS_KS = np.array([0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15])   # strikes relatifs des forward-start
@@ -99,6 +100,81 @@ def c_kl(solver) -> float:
     return float(np.sum(w * np.log(solver.M * w)))
 
 
+def _eval_D_single(ds: Dataset, S_paths: np.ndarray, a_paths: np.ndarray) -> Dict:
+    T = ds.maturities[-1]
+    sl = ds.slices[-1]
+    tgt = ds.target_ivs(len(ds.slices) - 1)
+    t0 = time.perf_counter()
+    D1 = DualMCSolver(
+        replace(ds.prior, T=T), [sl], ds.s_grid, ds.a_grid,
+        S_paths=S_paths[[0, -1]], a_paths=a_paths[[0, -1]],
+    )
+    D1.calibrate(max_iter=60, verbose=False)
+    elapsed = time.perf_counter() - t0
+    diag = D1.compute_diagnostics()
+    model_iv = ivs(D1.call_prices(T, sl.strikes), sl.strikes, T)
+    return {
+        **iv_error_stats(model_iv, tgt),
+        "iters": D1.n_iter,
+        "time": elapsed,
+        "kl": diag["dual_value"],
+        "mart_err": diag["max_martingale_err"],
+        "err_curve": (model_iv - tgt) * 1e4,
+    }
+
+
+def _eval_D_double(ds: Dataset, S_paths: np.ndarray, a_paths: np.ndarray):
+    t0 = time.perf_counter()
+    D2 = DualMCSolver(ds.prior, ds.slices, ds.s_grid, ds.a_grid, S_paths=S_paths, a_paths=a_paths)
+    D2.calibrate(max_iter=80, verbose=False)
+    elapsed = time.perf_counter() - t0
+    diag = D2.compute_diagnostics()
+    e1_double = {"time": elapsed, "iters": D2.n_iter, "kl": diag["dual_value"], "ess": diag["ess_ratio"], "per_T": []}
+    for i, s in enumerate(ds.slices):
+        m_iv = ivs(D2.call_prices(s.T, s.strikes), s.strikes, s.T)
+        e1_double["per_T"].append({
+            **iv_error_stats(m_iv, ds.target_ivs(i)),
+            "err_curve": (m_iv - ds.target_ivs(i)) * 1e4,
+            "mart_err": diag[f"martingale_err_{i}"],
+        })
+    e2_entry = {
+        **model_report(ds, D2.call_prices, D2.forward_start),
+        "time": elapsed,
+        "n_params": len(D2.x),
+        "kl": diag["dual_value"],
+        "ess": diag["ess_ratio"],
+    }
+    return D2, elapsed, e1_double, e2_entry
+
+
+def ensure_method_D(res: Dict[str, Dict], save: bool = True) -> Dict[str, Dict]:
+    """
+    Complète instantanément (~0.5 s / jeu) les résultats existants (.pkl) avec la méthode D
+    (DualMCSolver) dans E1 (1 et 2 maturités) et E2 (MSB (D)), sans recalculer les EDP A/A2/B.
+    """
+    for name, r in res.items():
+        need_e1_1 = "E1" in r and "D" not in r["E1"].get("single", {})
+        need_e1_2 = "E1" in r and "D" not in r["E1"].get("double", {})
+        need_e2 = "E2" in r and "MSB (D)" not in r["E2"]
+        if not (need_e1_1 or need_e1_2 or need_e2):
+            continue
+        ds = load_dataset(name)
+        S_paths, a_paths = simulate_sabr(ds.prior, ds.maturities)
+        if need_e1_1:
+            r["E1"]["single"]["D"] = _eval_D_single(ds, S_paths, a_paths)
+        if need_e1_2 or need_e2:
+            _, _, e1_d, e2_d = _eval_D_double(ds, S_paths, a_paths)
+            if need_e1_2:
+                r["E1"]["double"]["D"] = e1_d
+            if need_e2:
+                r["E2"]["MSB (D)"] = e2_d
+        if save:
+            os.makedirs(RESULTS, exist_ok=True)
+            pickle.dump(r, open(os.path.join(RESULTS, f"{name}.pkl"), "wb"))
+        print(f"  [D] ajouté pour {name}", flush=True)
+    return res
+
+
 # ==============================================================================
 # 1. E1 — Comparaison des optimiseurs
 # ==============================================================================
@@ -145,7 +221,11 @@ def run_E1(ds: Dataset, ctx: Dict) -> Dict:
     finish("C", C1, 25, t0, lambda K: C1.price_payoff(lambda S: np.maximum(S[-1] - K, 0.0)),
            c_kl(C1), C1.compute_diagnostics()["max_martingale_err"])
 
-    # --- deux maturités : A2 (déjà calibré dans ctx) et C
+    out["single"]["D"] = _eval_D_single(ds, S_paths, a_paths)
+    print(f"  E1 D   1 mat : rmse {out['single']['D']['rmse_bp']:7.1f} bp  "
+          f"max {out['single']['D']['max_bp']:7.1f} bp  {out['single']['D']['time']:6.1f} s", flush=True)
+
+    # --- deux maturités : A2 (déjà calibré dans ctx), C et D
     A2, t_A2 = ctx["A2"], ctx["A2_time"]
     out["double"]["A2"] = {"time": t_A2, "iters": A2.n_iter, "kl": A2.state["psi"], "per_T": []}
     for i, s in enumerate(ds.slices):
@@ -168,7 +248,10 @@ def run_E1(ds: Dataset, ctx: Dict) -> Dict:
         out["double"]["C"]["per_T"].append({**iv_error_stats(m_iv, ds.target_ivs(i)),
                                             "err_curve": (m_iv - ds.target_ivs(i)) * 1e4,
                                             "mart_err": diag["max_martingale_err"]})
-    for k in ("A2", "C"):
+    D2, t_D2, e1_D2, e2_D2 = _eval_D_double(ds, S_paths, a_paths)
+    ctx["D2"], ctx["D2_time"], ctx["E2_D"] = D2, t_D2, e2_D2
+    out["double"]["D"] = e1_D2
+    for k in ("A2", "D", "C"):
         r = out["double"][k]
         print(f"  E1 {k:3s} 2 mat : rmse T1 {r['per_T'][0]['rmse_bp']:7.1f}  T2 {r['per_T'][1]['rmse_bp']:7.1f} bp  "
               f"{r['time']:6.1f} s", flush=True)
@@ -214,6 +297,11 @@ def run_E2(ds: Dataset, ctx: Dict) -> Dict:
     msb = ctx["msb_A2"]
     out["MSB (A2)"] = {**model_report(ds, msb.call_prices, msb.forward_start), "time": ctx["A2_time"],
                        "n_params": len(ctx["A2"].omega), "kl": ctx["A2"].state["psi"]}
+    if "E2_D" in ctx:
+        out["MSB (D)"] = ctx["E2_D"]
+    else:
+        S_paths, a_paths = ctx.get("paths") or simulate_sabr(ds.prior, ds.maturities)
+        _, _, _, out["MSB (D)"] = _eval_D_double(ds, S_paths, a_paths)
     prior = MSBModel.prior(ctx["A2"].grid)
     out["Prior SABR"] = {**model_report(ds, prior.call_prices, prior.forward_start), "time": 0.0, "n_params": 4}
     for key, cls in BENCHMARKS.items():
@@ -325,11 +413,12 @@ def run_dataset(name: str, exps: List[str]) -> Dict:
 # ==============================================================================
 COLORS = {  # couleur fixe par méthode, dans toutes les figures
     "A2": "#257de0", "MSB (A2)": "#257de0", "A2 (joint)": "#257de0",
+    "D": "#c0392b", "MSB (D)": "#c0392b",
     "C": "#f47230", "A": "#00b894", "A(T2) seul": "#00b894", "B": "#f2a600",
     "Heston": "#ee7fac", "Bergomi 1F": "#008a17", "Black-Scholes": "#6a4ce2",
     "A x2 (recollé)": "#ec4647", "Prior SABR": "#999999",
 }
-E2_MODELS = ["MSB (A2)", "Heston", "Bergomi 1F", "Black-Scholes", "Prior SABR"]
+E2_MODELS = ["MSB (A2)", "MSB (D)", "Heston", "Bergomi 1F", "Black-Scholes", "Prior SABR"]
 E3_METHODS = ["A2 (joint)", "A(T2) seul", "A x2 (recollé)"]
 
 
@@ -427,8 +516,8 @@ def figure_E1(res):
         if m in E1["single"] and i == 1:
             return E1["single"][m]["err_curve"]
         return None
-    return _error_grid(res, "E1 — erreur de vol par strike (A, B, C : dernière maturité seulement)", get,
-                       ["A2", "C", "A", "B"])
+    return _error_grid(res, "E1 — erreur de vol par strike (A, B : dernière maturité ; A2, C, D : deux maturités)", get,
+                       ["A2", "D", "C", "A", "B"])
 
 
 def figure_E3(res):
@@ -440,12 +529,13 @@ def figure_E2(res):
     import matplotlib.pyplot as plt
     _style_axes()
     names = [n for n in res if "E2" in res[n]]
+    models = [m for m in E2_MODELS if all(m in res[n]["E2"] for n in names)]
     fig, axes = plt.subplots(len(names), 3, figsize=(14, 2.8 * len(names)), squeeze=False)
     for row, name in enumerate(names):
         E2 = res[name]["E2"]
         for i in range(2):
             ax = axes[row, i]
-            for m in E2_MODELS:
+            for m in models:
                 p = E2[m]["per_T"][i]
                 ax.plot(p["K_oos"], p["err_oos"], "-", lw=2, color=COLORS[m], label=m)
             K = res[name]["strikes"][i]
@@ -455,7 +545,7 @@ def figure_E2(res):
             ax.set_title(f"{name} — T = {res[name]['maturities'][i]:.2f} (gris = strikes calibrés)", fontsize=9)
             ax.set_ylabel("erreur de vol (bp)")
         ax = axes[row, 2]
-        for m in E2_MODELS:
+        for m in models:
             ax.plot(FS_KS * 100, E2[m]["fs_vols"] * 100, "-o", ms=3, lw=2, color=COLORS[m], label=m)
         if "_true_fs_vols" in E2:
             ax.plot(FS_KS * 100, E2["_true_fs_vols"] * 100, "k--", lw=1.5, label="vrai")
@@ -465,7 +555,7 @@ def figure_E2(res):
     axes[0, 2].legend(fontsize=8)
     for ax in axes[-1]:
         ax.set_xlabel("strike (S0 = 100) / strike relatif (%)")
-    fig.suptitle("E2 — MSB contre Black-Scholes / Heston / Bergomi 1F (hors échantillon + smile forward)")
+    fig.suptitle("E2 — MSB (A2, D) contre Black-Scholes / Heston / Bergomi 1F (hors échantillon + smile forward)")
     fig.tight_layout()
     return fig
 
@@ -498,18 +588,20 @@ def figure_E1_bars(res):
     import matplotlib.pyplot as plt
     _style_axes()
     names = [n for n in res if "E1" in res[n]]
+    algos_1 = [a for a in ("A", "B", "C", "D") if all(a in res[n]["E1"]["single"] for n in names)]
+    algos_2 = [a for a in ("A2", "D", "C") if all(a in res[n]["E1"]["double"] for n in names)]
     fig, axes = plt.subplots(2, 2, figsize=(13, 7.5))
-    one = {a: {n: res[n]["E1"]["single"][a]["rmse_bp"] for n in names} for a in ("A", "B", "C")}
-    one_t = {a: {n: res[n]["E1"]["single"][a]["time"] for n in names} for a in ("A", "B", "C")}
-    two = {a: {n: max(p["rmse_bp"] for p in res[n]["E1"]["double"][a]["per_T"]) for n in names} for a in ("A2", "C")}
-    two_t = {a: {n: res[n]["E1"]["double"][a]["time"] for n in names} for a in ("A2", "C")}
-    _grouped_bars(axes[0, 0], names, ["A", "B", "C"], one, log=True, ylabel="RMSE de vol (bp)", ref=2, ref_label="tolérance 2 bp")
+    one = {a: {n: res[n]["E1"]["single"][a]["rmse_bp"] for n in names} for a in algos_1}
+    one_t = {a: {n: res[n]["E1"]["single"][a]["time"] for n in names} for a in algos_1}
+    two = {a: {n: max(p["rmse_bp"] for p in res[n]["E1"]["double"][a]["per_T"]) for n in names} for a in algos_2}
+    two_t = {a: {n: res[n]["E1"]["double"][a]["time"] for n in names} for a in algos_2}
+    _grouped_bars(axes[0, 0], names, algos_1, one, log=True, ylabel="RMSE de vol (bp)", ref=2, ref_label="tolérance 2 bp")
     axes[0, 0].set_title("Une maturité : précision (plus bas = mieux)")
-    _grouped_bars(axes[0, 1], names, ["A", "B", "C"], one_t, log=True, ylabel="temps (s)")
+    _grouped_bars(axes[0, 1], names, algos_1, one_t, log=True, ylabel="temps (s)")
     axes[0, 1].set_title("Une maturité : temps de calcul")
-    _grouped_bars(axes[1, 0], names, ["A2", "C"], two, log=True, ylabel="RMSE de la pire maturité (bp)", ref=2, ref_label="tolérance 2 bp")
+    _grouped_bars(axes[1, 0], names, algos_2, two, log=True, ylabel="RMSE de la pire maturité (bp)", ref=2, ref_label="tolérance 2 bp")
     axes[1, 0].set_title("Deux maturités : précision")
-    _grouped_bars(axes[1, 1], names, ["A2", "C"], two_t, log=True, ylabel="temps (s)")
+    _grouped_bars(axes[1, 1], names, algos_2, two_t, log=True, ylabel="temps (s)")
     axes[1, 1].set_title("Deux maturités : temps de calcul")
     axes[0, 0].legend(fontsize=8)
     axes[1, 0].legend(fontsize=8)
@@ -522,7 +614,8 @@ def figure_E2_bars(res):
     import matplotlib.pyplot as plt
     _style_axes()
     names = [n for n in res if "E2" in res[n]]
-    models = [m for m in E2_MODELS if m != "Prior SABR"]
+    present_all = [m for m in E2_MODELS if all(m in res[n]["E2"] for n in names)]
+    models = [m for m in present_all if m != "Prior SABR"]
     fig, axes = plt.subplots(2, 2, figsize=(13, 7.5))
     mean_in = {m: {n: np.mean([p["in"]["rmse_bp"] for p in res[n]["E2"][m]["per_T"]]) for n in names} for m in models}
     mean_oos = {m: {n: np.mean([p["oos"]["rmse_bp"] for p in res[n]["E2"][m]["per_T"]]) for n in names} for m in models}
@@ -539,7 +632,7 @@ def figure_E2_bars(res):
         vals = {m: {mats[i]: spx[m]["per_T"][i]["quotes"]["in_spread"] * 100 for i in range(2)} for m in models}
         _grouped_bars(ax, mats, models, vals, ylabel="cotations dans le bid-ask (%)")
         ax.set_ylim(0, 100)
-        for j, m in enumerate(models):          # valeur au-dessus de chaque barre (peu de barres)
+        for j, m in enumerate(models):
             for i, g in enumerate(mats):
                 v = vals[m][g]
                 ax.text(i - 0.4 + 0.8 / len(models) * (j + 0.5), v + 1.5, f"{v:.0f}", ha="center", fontsize=8)
@@ -548,9 +641,9 @@ def figure_E2_bars(res):
 
     ax = axes[1, 1]                                  # vol forward ATM : points (écarts de quelques %)
     x = np.arange(len(names))
-    for j, m in enumerate(E2_MODELS):
+    for j, m in enumerate(present_all):
         v = [res[n]["E2"][m]["fs_vols"][3] * 100 for n in names]
-        ax.scatter(x - 0.3 + 0.6 * j / (len(E2_MODELS) - 1), v, s=46, color=COLORS[m], label=m, zorder=3,
+        ax.scatter(x - 0.3 + 0.6 * j / max(len(present_all) - 1, 1), v, s=46, color=COLORS[m], label=m, zorder=3,
                    edgecolor="white", linewidth=1)
     for i, n in enumerate(names):
         if "_true_fs_vols" in res[n]["E2"]:
@@ -562,7 +655,7 @@ def figure_E2_bars(res):
     ax.set_title("Exotique : même vanilles, prix forward-start différents")
     ax.grid(axis="x", visible=False)
     ax.legend(fontsize=7, ncol=2)
-    fig.suptitle("E2 — MSB contre Black-Scholes / Heston / Bergomi 1F")
+    fig.suptitle("E2 — MSB (A2, D) contre Black-Scholes / Heston / Bergomi 1F")
     fig.tight_layout()
     return fig
 
@@ -619,8 +712,13 @@ if __name__ == "__main__":
     ap.add_argument("--datasets", nargs="+", default=ALL_DATASETS, choices=ALL_DATASETS)
     ap.add_argument("--exps", nargs="+", default=["E1", "E2", "E3"], choices=["E1", "E2", "E3"])
     ap.add_argument("--report", action="store_true", help="fusionne results/*.pkl en tableaux et figures")
+    ap.add_argument("--add-D", action="store_true", help="ajoute rapidement la méthode D aux results/*.pkl puis régénère le rapport")
     args = ap.parse_args()
-    if args.report:
+    if args.add_D:
+        res = load_results(args.datasets)
+        ensure_method_D(res, save=True)
+        build_report()
+    elif args.report:
         build_report()
     else:
         for d in args.datasets:
