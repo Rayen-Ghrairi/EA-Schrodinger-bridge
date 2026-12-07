@@ -734,6 +734,136 @@ def figure_E3_bars(res):
     return fig
 
 
+# ==============================================================================
+# 6. Diagnostics intelligents : SPX Bid-Ask, Exotiques path-dependent & Scorecard
+# ==============================================================================
+def figure_spx_smiles(res: Dict[str, Dict]):
+    """
+    Trace les vrais smiles de vol implicite (%) sur le S&P 500 face à la bande [iv_bid, iv_ask]
+    du marché réel, pour visualiser exactement où chaque modèle sort du spread.
+    """
+    import matplotlib.pyplot as plt
+    if "spx" not in res or "E2" not in res["spx"]:
+        return None
+    _style_axes()
+    ds = load_dataset("spx")
+    E2 = res["spx"]["E2"]
+    models = [m for m in ["MSB (A2)", "MSB (D*)", "MSB (D)", "Bergomi 1F", "Rough Bergomi", "Heston", "Prior SABR"]
+              if m in E2]
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4.8))
+    for i, ax in enumerate(axes):
+        q = ds.quotes[i]
+        k_q = q["k"]
+        ax.fill_between(k_q, q["iv_bid"] * 100.0, q["iv_ask"] * 100.0,
+                        color="#dfe6e9", alpha=0.85, label="Spread Bid–Ask SPX")
+        ax.plot(k_q, q["iv_mid"] * 100.0, "k.", ms=2.5, alpha=0.55, label="Mid SPX")
+
+        band = oos_strikes(ds, i)
+        sel = (k_q >= band[0]) & (k_q <= band[-1])
+        k_eval = k_q[sel]
+        for m in models:
+            p = E2[m]["per_T"][i]
+            # Reconstruit le smile modèle à partir de t_oos + err_oos (aucun recalcul lourd)
+            t_oos = q["iv_mid"][sel] * 100.0
+            m_iv = t_oos + p["err_oos"] / 100.0
+            ax.plot(k_eval, m_iv, lw=2.0, color=COLORS[m], label=m)
+
+        ax.set_title(f"SPX réel — Smile à T = {ds.maturities[i]:.2f} an", fontweight="bold")
+        ax.set_xlabel("Strike normalisé (Forward = 100)")
+        ax.set_ylabel("Volatilité implicite (%)")
+    axes[0].legend(fontsize=7.5, loc="upper right", ncol=2)
+    fig.suptitle("Test 1 — Smiles modèles vs fourchette Bid–Ask réelle du S&P 500", fontweight="bold")
+    fig.tight_layout()
+    return fig
+
+
+def run_path_dependent_comparison(dataset_name: str = "spx", n_paths: int = 30_000, seed: int = 2026):
+    """
+    Compare à calibration vanille égale le prix d'options path-dependent (Asiatique, Barrière
+    Up-and-Out, Down-and-In Put, Variance réalisée) entre MSB-D, MSB-D*, Heston, Bergomi 1F
+    et Rough Bergomi. Retourne un DataFrame prêt à afficher.
+    """
+    import pandas as pd
+
+    ds = load_dataset(dataset_name)
+    T1, T2 = ds.maturities[0], ds.maturities[-1]
+
+    # Payoffs path-dependent standardisés sur S_paths de forme (N_dates, M)
+    def _eval_exotics(S_paths: np.ndarray, weights: Optional[np.ndarray] = None) -> Dict[str, float]:
+        M = S_paths.shape[1]
+        w = np.full(M, 1.0 / M) if weights is None else weights
+        avg_s = np.mean(S_paths, axis=0)
+        max_s = np.max(S_paths, axis=0)
+        min_s = np.min(S_paths, axis=0)
+        log_rets = np.diff(np.log(np.maximum(S_paths, 1e-8)), axis=0)
+        rv_ann = np.sum(log_rets**2, axis=0) / T2
+
+        return {
+            "Asiatique Call ATM": float(np.sum(w * np.maximum(avg_s - S0, 0.0))),
+            "Barrière Up&Out (K=100, B=115)": float(np.sum(w * np.maximum(S_paths[-1] - 100.0, 0.0) * (max_s < 115.0))),
+            "Barrière Down&In Put (K=100, B=90)": float(np.sum(w * np.maximum(100.0 - S_paths[-1], 0.0) * (min_s <= 90.0))),
+            "Vol Réalisée (%)": float(np.sqrt(np.sum(w * rv_ann)) * 100.0),
+        }
+
+    # Simulation fine (12 dates intermédiaires par tranche) pour observer les barrières
+    fine_mats = list(np.linspace(0.0, T1, 13)[1:]) + list(np.linspace(T1, T2, 13)[1:])
+    idx_T1, idx_T2 = 12, 24
+
+    rows = []
+    # 1. Paramétriques : Heston, Bergomi 1F, Rough Bergomi
+    h = BENCHMARKS["Heston"]().calibrate(ds.slices)
+    h_old_m = h.maturities
+    h.maturities = fine_mats
+    S_h, _ = h.sample_paths(n_paths=n_paths, steps_per_year=252, seed=seed)
+    h.maturities = h_old_m
+    rows.append({"modèle": "Heston", **_eval_exotics(S_h)})
+
+    b = BENCHMARKS["Bergomi1F"](n_paths=n_paths, steps_per_year=200, seed=seed).calibrate(ds.slices)
+    rows.append({"modèle": "Bergomi 1F", **_eval_exotics(b.paths)})
+
+    rb = RoughBergomiModel(n_paths=min(n_paths, 20_000), steps_per_year=50, seed=seed).calibrate(ds.slices)
+    rows.append({"modèle": "Rough Bergomi", **_eval_exotics(rb.paths)})
+
+    # 2. MSB-D sur Prior SABR (dates [0, T1, T2])
+    S_sabr, a_sabr = simulate_sabr(ds.prior, ds.maturities, n_paths=n_paths, seed=seed)
+    D_sabr = DualMCSolver(ds.prior, ds.slices, ds.s_grid, ds.a_grid, S_paths=S_sabr, a_paths=a_sabr).calibrate()
+    rows.append({"modèle": "MSB (D — SABR)", **_eval_exotics(S_sabr, D_sabr.weights)})
+
+    # 3. MSB-D* sur meilleur prior pré-calibré (Bergomi 1F ou Heston)
+    S_b, a_b = b.sample_paths(n_paths=n_paths, seed=seed)
+    D_star = DualMCSolver(
+        replace(ds.prior, a0=float(a_b[0, 0]), T=T2), ds.slices, ds.s_grid, ds.a_grid, S_paths=S_b, a_paths=a_b
+    ).calibrate()
+    rows.append({"modèle": "MSB (D* — Bergomi 1F)", **_eval_exotics(S_b, D_star.weights)})
+
+    return pd.DataFrame(rows).round(3)
+
+
+def make_scorecard(res: Dict[str, Dict]):
+    """Tableau décisionnel agrégeant précision in/oos, SPX bid-ask et temps moyen sur tous les jeux."""
+    import pandas as pd
+    names = [n for n in res if "E2" in res[n]]
+    models = [m for m in E2_MODELS if all(m in res[n]["E2"] for n in names)]
+    rows = []
+    for m in models:
+        in_errs = [np.mean([p["in"]["rmse_bp"] for p in res[n]["E2"][m]["per_T"]]) for n in names]
+        oos_errs = [np.mean([p["oos"]["rmse_bp"] for p in res[n]["E2"][m]["per_T"]]) for n in names]
+        times = [res[n]["E2"][m]["time"] for n in names]
+        spx_in = np.nan
+        if "spx" in res and m in res["spx"]["E2"]:
+            p_spx = res["spx"]["E2"][m]["per_T"]
+            spx_in = float(np.mean([p["quotes"]["in_spread"] * 100.0 for p in p_spx]))
+        rows.append({
+            "Modèle": m,
+            "RMSE In-Sample moy (bp)": round(float(np.mean(in_errs)), 2),
+            "RMSE OOS moy (bp)": round(float(np.mean(oos_errs)), 2),
+            "SPX dans Bid-Ask (%)": round(spx_in, 1),
+            "Temps moyen (s)": round(float(np.mean(times)), 2),
+        })
+    return pd.DataFrame(rows)
+
+
 def build_report():
     import matplotlib
     matplotlib.use("Agg")
