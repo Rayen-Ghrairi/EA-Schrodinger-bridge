@@ -1,0 +1,6 @@
+modèle,RMSE vs mid T1,RMSE vs mid T2,dans bid-ask T1 (%),dans bid-ask T2 (%),n cotations
+MSB (A2),24.94,15.84,88.81,86.96,447
+Prior SABR,634.05,806.09,1.4,0.62,447
+Black-Scholes,725.13,1015.83,1.05,0.0,447
+Heston,44.41,63.08,24.13,42.24,447
+Bergomi 1F,12.91,27.33,82.17,55.28,447

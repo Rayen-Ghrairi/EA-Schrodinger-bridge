@@ -1,0 +1,16 @@
+
+=== synth-term ===
+  A2 calibré en 53.8 s (10 itérations)
+  E1 A   1 mat : rmse     0.9 bp  max     2.0 bp    31.0 s
+  E1 B   1 mat : rmse     3.2 bp  max    10.5 bp    36.4 s
+  E1 C   1 mat : rmse    23.2 bp  max    38.0 bp     0.6 s
+  E1 A2  2 mat : rmse T1     1.0  T2     0.6 bp    53.8 s
+  E1 C   2 mat : rmse T1    34.3  T2    35.7 bp    37.8 s
+  E2 MSB (A2)    : in T1     1.0  T2     0.6 | oos T1     1.3  T2     3.5 bp | fwd vol ATM 26.94%  (53.8 s)
+  E2 Prior SABR  : in T1   390.3  T2   676.4 | oos T1   388.9  T2   672.4 bp | fwd vol ATM 17.97%  (0.0 s)
+  E2 Black-Scholes: in T1     0.7  T2     0.4 | oos T1     0.6  T2     0.2 bp | fwd vol ATM 27.67%  (0.1 s)
+  E2 Heston      : in T1     0.9  T2     0.5 | oos T1     0.8  T2     0.5 bp | fwd vol ATM 27.67%  (3.7 s)
+  E2 Bergomi 1F  : in T1     3.2  T2     0.8 | oos T1     2.7  T2     0.7 bp | fwd vol ATM 27.74%  (10.6 s)
+  E3 A2 (joint)     : T1     1.0  T2     0.6 bp  KL   2.71  fwd ATM 26.94%    53.8 s
+  E3 A(T2) seul     : T1    37.2  T2     0.9 bp  KL   2.57  fwd ATM 27.16%    31.0 s
+  E3 A x2 (recollé) : T1     1.1  T2    43.1 bp  KL   4.70  fwd ATM 26.06%    56.0 s
