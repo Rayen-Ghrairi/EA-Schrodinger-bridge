@@ -826,7 +826,7 @@ def run_path_dependent_comparison(dataset_name: str = "spx", n_paths: int = 30_0
     rows.append({"modèle": "Rough Bergomi", **_eval_exotics(rb.paths)})
 
     # 2. MSB-D sur Prior SABR (dates [0, T1, T2])
-    S_sabr, a_sabr = simulate_sabr(ds.prior, ds.maturities, n_paths=n_paths, seed=seed)
+    S_sabr, a_sabr = simulate_sabr(ds.prior, ds.maturities, M=n_paths, seed=seed)
     D_sabr = DualMCSolver(ds.prior, ds.slices, ds.s_grid, ds.a_grid, S_paths=S_sabr, a_paths=a_sabr).calibrate()
     rows.append({"modèle": "MSB (D — SABR)", **_eval_exotics(S_sabr, D_sabr.weights)})
 
