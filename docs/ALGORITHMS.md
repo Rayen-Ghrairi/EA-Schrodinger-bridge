@@ -10,7 +10,7 @@ This note explains the calibration algorithms in this repository, why each works
 | **C** | `msb/optimizer.py` | `MartingaleSinkhorn` | alternating hedge / tilt (Sinkhorn), Monte Carlo |
 | **D** | `msb/optimizer_D.py` | `DualMCSolver` | **dual on finitely many calls, L-BFGS-B, Monte Carlo ($N\ge 1$)** |
 
-`msb/msb_common.py` holds the SABR prior, the PDE engine shared by A and B, and the Black–Scholes utilities. `tests/tests_universal.py` runs all three on the same market targets.
+`msb/msb_common.py` holds the SABR prior, the PDE engine shared by A and B, and the Black–Scholes utilities. `tests/tests_universal.py` runs all three on the same market targets. 
 
 ---
 
