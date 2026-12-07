@@ -30,7 +30,7 @@ from typing import Dict, List
 
 import numpy as np
 
-from models.benchmarks import BENCHMARKS, RoughBergomiModel, bs_vega
+from models.benchmarks import BENCHMARKS, RoughBergomiModel, SABRModel, bs_vega
 from marketdata.market_data import ALL_DATASETS, HESTON_TRUE, S0, Dataset, load_dataset, strikes_from_density, heston_calls
 from msb.msb_common import SABRGrid, SABRParams, bs_call_price, implied_vol_call
 from msb.msb_pricing import MSBModel, glue_models
@@ -177,19 +177,43 @@ def _eval_D_calibrated_prior(ds: Dataset, h_model, b_model, n_paths: int = 60_00
     return best_name, diag, entry
 
 
+def _eval_A_calibrated_prior(ds: Dataset) -> Dict:
+    """Calibre SABR (Hagan) sur les deux maturités puis lance A2 (EDP) depuis ce prior pré-calibré."""
+    sabr_m = SABRModel(exact_pde=False).calibrate(ds.slices)
+    prior_tag = f"SABR(a0={sabr_m.p['a0']:.2f}, nu={sabr_m.p['nu']:.2f}, rho={sabr_m.p['rho']:.2f})"
+    print(f"  [A*] {ds.name}: démarrage sur {prior_tag}...", flush=True)
+    t0 = time.perf_counter()
+    # Grille 101x30x60 (~4-5x plus rapide sur lu.solve tout en gardant la précision au bp près)
+    fast_grid = dict(nx=101, ny=30, nt=60)
+    A_star = TwoMarginalCalibrator(sabr_m.sabr_params, ds.slices, ds.s_grid, ds.a_grid, **fast_grid)
+    A_star.calibrate(max_iter=15, verbose=True)
+    elapsed = time.perf_counter() - t0 + float(sabr_m.calib_time)
+    msb_a_star = MSBModel.from_two_marginal(A_star, "MSB (A*)")
+    return {
+        **model_report(ds, msb_a_star.call_prices, msb_a_star.forward_start),
+        "time": elapsed,
+        "n_params": len(A_star.omega),
+        "kl": float(A_star.state["psi"]),
+        "prior_used": prior_tag,
+    }
+
+
 def ensure_method_D(res: Dict[str, Dict], save: bool = True) -> Dict[str, Dict]:
     """
-    Complète rapidement les résultats existants (.pkl) avec :
-      - ``D`` dans E1 (1 et 2 maturités) et ``MSB (D)`` dans E2 (prior SABR),
-      - ``MSB (D*)`` dans E2 (meilleur prior pré-calibré entre Heston et Bergomi 1F).
+    Complète les résultats existants (.pkl) avec :
+      - ``D`` dans E1 (1 et 2 maturités) et ``MSB (D)`` dans E2 (prior SABR neutre),
+      - ``MSB (D*)`` dans E2 (meilleur prior pré-calibré entre Heston et Bergomi 1F),
+      - ``MSB (A*)`` dans E2 (A2 sur prior SABR pré-calibré conjointement),
+      - ``Rough Bergomi`` dans E2.
     """
     for name, r in res.items():
         need_e1_1 = "E1" in r and "D" not in r["E1"].get("single", {})
         need_e1_2 = "E1" in r and "D" not in r["E1"].get("double", {})
         need_e2_d = "E2" in r and "MSB (D)" not in r["E2"]
         need_e2_ds = "E2" in r and "MSB (D*)" not in r["E2"]
+        need_e2_as = "E2" in r and "MSB (A*)" not in r["E2"]
         need_e2_rb = "E2" in r and "Rough Bergomi" not in r["E2"]
-        if not (need_e1_1 or need_e1_2 or need_e2_d or need_e2_ds or need_e2_rb):
+        if not (need_e1_1 or need_e1_2 or need_e2_d or need_e2_ds or need_e2_as or need_e2_rb):
             continue
         ds = load_dataset(name)
         if need_e1_1 or need_e1_2 or need_e2_d:
@@ -209,6 +233,13 @@ def ensure_method_D(res: Dict[str, Dict], save: bool = True) -> Dict[str, Dict]:
             r["E2"]["MSB (D*)"] = e2_ds
             print(
                 f"  [D*] {name}: prior={best_name} | KL={diag['dual_value']:.4f} | ESS={diag['ess_ratio']:.1%}",
+                flush=True,
+            )
+        if need_e2_as:
+            e2_as = _eval_A_calibrated_prior(ds)
+            r["E2"]["MSB (A*)"] = e2_as
+            print(
+                f"  [A*] {name}: prior={e2_as['prior_used']} | KL={e2_as['kl']:.4f} ({e2_as['time']:.1f} s)",
                 flush=True,
             )
         if need_e2_rb:
@@ -367,6 +398,7 @@ def run_E2(ds: Dataset, ctx: Dict) -> Dict:
             out[m.name]["params"] = {"omega": m.omega, "k": m.k, "rho": m.rho, "xi": list(m.xis)}
         if key == "rBergomi":
             out[m.name]["params"] = {"eta": m.eta, "H": m.H, "rho": m.rho, "xi": list(m.xis)}
+    out["MSB (A*)"] = _eval_A_calibrated_prior(ds)
     _, _, out["MSB (D*)"] = _eval_D_calibrated_prior(ds, calibrated_bench["Heston"], calibrated_bench["Bergomi1F"])
     if ds.name == "synth-heston":                       # vérité terrain connue pour les forward-start
         from models.benchmarks import HestonModel
@@ -468,13 +500,13 @@ def run_dataset(name: str, exps: List[str]) -> Dict:
 # 5. Rapport : tableaux (DataFrames) + figures, partagés par le CLI et le notebook
 # ==============================================================================
 COLORS = {  # couleur fixe par méthode, dans toutes les figures
-    "A2": "#257de0", "MSB (A2)": "#257de0", "A2 (joint)": "#257de0",
+    "A2": "#257de0", "MSB (A2)": "#257de0", "A2 (joint)": "#257de0", "MSB (A*)": "#1abc9c",
     "D": "#c0392b", "MSB (D)": "#c0392b", "MSB (D*)": "#8e44ad",
     "C": "#f47230", "A": "#00b894", "A(T2) seul": "#00b894", "B": "#f2a600",
     "Heston": "#ee7fac", "Bergomi 1F": "#008a17", "Rough Bergomi": "#34495e",
     "Black-Scholes": "#6a4ce2", "A x2 (recollé)": "#ec4647", "Prior SABR": "#999999",
 }
-E2_MODELS = ["MSB (A2)", "MSB (D)", "MSB (D*)", "Heston", "Bergomi 1F", "Rough Bergomi", "Black-Scholes", "Prior SABR"]
+E2_MODELS = ["MSB (A2)", "MSB (A*)", "MSB (D)", "MSB (D*)", "Heston", "Bergomi 1F", "Rough Bergomi", "Black-Scholes", "Prior SABR"]
 E3_METHODS = ["A2 (joint)", "A(T2) seul", "A x2 (recollé)"]
 
 
@@ -748,7 +780,7 @@ def figure_spx_smiles(res: Dict[str, Dict]):
     _style_axes()
     ds = load_dataset("spx")
     E2 = res["spx"]["E2"]
-    models = [m for m in ["MSB (A2)", "MSB (D*)", "MSB (D)", "Bergomi 1F", "Rough Bergomi", "Heston", "Prior SABR"]
+    models = [m for m in ["MSB (A2)", "MSB (A*)", "MSB (D*)", "MSB (D)", "Bergomi 1F", "Rough Bergomi", "Heston", "Prior SABR"]
               if m in E2]
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 4.8))
