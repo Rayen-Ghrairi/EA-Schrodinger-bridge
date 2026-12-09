@@ -18,6 +18,7 @@ from .optimizer_2marginals import MaturitySlice, TwoMarginalCalibrator, calls_fr
 from .optimizer_A import DualHJBCalibrator
 from .optimizer_B import PicardSinkhornPDE
 from .optimizer_D import DualMCSolver
+from .optimizer_E import ColeHopfSinkhornPDE
 
 CALIBRATORS = {
     "A": DualHJBCalibrator,
@@ -25,6 +26,7 @@ CALIBRATORS = {
     "B": PicardSinkhornPDE,
     "C": MartingaleSinkhorn,
     "D": DualMCSolver,
+    "E": ColeHopfSinkhornPDE,
 }
 
 
@@ -50,6 +52,7 @@ __all__ = [
     "PicardSinkhornPDE",
     "MartingaleSinkhorn",
     "DualMCSolver",
+    "ColeHopfSinkhornPDE",
     "MaturitySlice",
     "calls_from_density",
     "check_calendar_arbitrage",

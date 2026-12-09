@@ -39,6 +39,7 @@ from msb.optimizer_2marginals import TwoMarginalCalibrator, calls_from_density
 from msb.optimizer_A import DualHJBCalibrator
 from msb.optimizer_B import PicardSinkhornPDE
 from msb.optimizer_D import DualMCSolver
+from msb.optimizer_E import ColeHopfSinkhornPDE
 
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
 FS_KS = np.array([0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15])   # strikes relatifs des forward-start
@@ -1026,6 +1027,71 @@ def figure_D_paper_style(
     return fig
 
 
+def figure_E_paper_style(
+    dataset_name: str = "spx",
+    nx: int = 101,
+    ny: int = 30,
+    nt: int = 60,
+    max_iter: int = 80,
+    out_file: Optional[str] = None,
+):
+    """
+    Reproduit la Figure 2 de Henry-Labordère (2019) pour le modèle E (Cole-Hopf + Sinkhorn) :
+      - Gauche : smiles en vol implicite (%) vs Strike / S0 pour MKT, NAKED SABR et MODEL (E).
+      - Droite : poids équivalents omega* obtenus par projection du potentiel f*(S) sur les calls.
+    """
+    import matplotlib.pyplot as plt
+
+    ds = load_dataset(dataset_name)
+    sl = ds.slices[-1]
+    T = sl.T
+    params = replace(ds.prior, T=T)
+    dens_tgt = ds.densities[-1]
+
+    print(f"[Figure 2 — Modèle E] Calibration Cole-Hopf + Sinkhorn sur {dataset_name} (T={T:.2f}, grille {nx}x{ny}x{nt})...", flush=True)
+    E = ColeHopfSinkhornPDE(
+        params, ds.s_grid, ds.a_grid, dens_tgt[None, :],
+        nx=nx, ny=ny, nt=nt,
+    )
+    for _ in range(max_iter):
+        if E.is_converged():
+            break
+        E.iterate()
+        d_e = E.compute_diagnostics()
+        print(f"  iter {E.n_iter:2d} | L1 = {d_e['max_marginal_l1_err']:.4e} | mart = {d_e['max_martingale_err']:.4e}", flush=True)
+
+    mkt_ivs = ds.target_ivs(len(ds.slices) - 1)
+    prior_ivs = ivs(E.call_prices(T, sl.strikes, prior=True), sl.strikes, T)
+    model_ivs = ivs(E.call_prices(T, sl.strikes, prior=False), sl.strikes, T)
+    moneyness = sl.strikes / params.S0
+    omega_e = E.call_weights(sl.strikes)
+
+    _style_axes()
+    fig, (ax_s, ax_w) = plt.subplots(1, 2, figsize=(13.5, 4.6))
+
+    ax_s.plot(moneyness, mkt_ivs * 100.0, "-", color="#257de0", lw=2.3, label="MKT")
+    ax_s.plot(moneyness, prior_ivs * 100.0, "-", color="#e67e22", lw=2.0, label="NAKED SABR")
+    ax_s.plot(moneyness, model_ivs * 100.0, "--", color="#8e44ad", lw=2.3, label="MODEL (E)")
+    ax_s.set_title(f"{dataset_name.upper()}, T = {T:.2f} ans (Cole-Hopf + Sinkhorn)", fontweight="bold")
+    ax_s.set_xlabel("Strike / S0")
+    ax_s.set_ylabel("Volatilité implicite (%)")
+    ax_s.legend(fontsize=9, loc="upper right")
+
+    idx = np.arange(1, len(omega_e) + 1)
+    ax_w.bar(idx, omega_e, color="#8e44ad", edgecolor="white", width=0.72)
+    ax_w.axhline(0.0, color="#444444", lw=0.9)
+    ax_w.set_xticks(idx)
+    ax_w.set_title(r"Weights ($\omega^*_\alpha$ projetés depuis $f^*$)", fontweight="bold")
+    ax_w.set_xlabel(r"Indice du strike $\alpha$")
+    ax_w.set_ylabel(r"$\omega^*_\alpha$")
+
+    fig.suptitle("Calibration aux vanilles — Modèle E : Cole-Hopf + Sinkhorn (style Figure 2, HL19)", fontweight="bold")
+    fig.tight_layout()
+    if out_file is not None:
+        fig.savefig(out_file, dpi=140)
+    return fig
+
+
 def figure_5_scenarios(
     T: float = 0.25,
     n_paths: int = 40_000,
@@ -1101,6 +1167,7 @@ def figure_5_scenarios(
     styles = {
         "A": ("A — Dual HJB", "#27ae60", "-", "o"),
         "D": ("D — Dual MC", "#c0392b", "-", "s"),
+        "E": ("E — Cole-Hopf + Sinkhorn", "#8e44ad", "--", "v"),
         "SABR": ("SABR (Paramétrique)", "#e67e22", "-.", "D"),
         "Bergomi 1F": ("Bergomi 1F (Paramétrique)", "#257de0", ":", "^"),
     }
@@ -1163,12 +1230,28 @@ def figure_5_scenarios(
         ivs_berg_plot = ivs(berg_m.call_prices(T, k_plot), k_plot, T) * 100.0
         print(f"    Bergomi 1F : {time.perf_counter() - t0:.1f} s", flush=True)
 
+        # 5. Modèle E (Cole-Hopf + Sinkhorn, HL19 §3.3.1)
+        t0 = time.perf_counter()
+        E = ColeHopfSinkhornPDE(prior, s_grid, a_grid, mu[None, :], nx=101, ny=30, nt=60)
+        e_l1, e_mart = [], []
+        for _ in range(60):
+            if E.is_converged():
+                break
+            E.iterate()
+            d_e = E.compute_diagnostics()
+            e_l1.append(d_e["max_marginal_l1_err"])
+            e_mart.append(max(d_e["max_martingale_err"], 1e-16))
+        E.finalize()
+        dens_E = E.get_induced_density(0)
+        ivs_E_plot = ivs(E.call_prices(T, k_plot), k_plot, T) * 100.0
+        print(f"    E ({len(e_l1)} it, stalled={E.stalled}) : {time.perf_counter() - t0:.1f} s", flush=True)
+
         ax_d, ax_c, ax_s = axes[row]
 
         # Colonne 1 : Densités
         ax_d.plot(s_grid, dens_prior, "--", color="#888888", lw=1.5, label=r"Prior $P^0$")
         ax_d.plot(s_grid, mu, "--", color="#111111", lw=2.0, label="Cible Marché")
-        for key, dens_m in [("A", dens_A), ("D", dens_D), ("SABR", dens_sabr), ("Bergomi 1F", dens_berg)]:
+        for key, dens_m in [("A", dens_A), ("D", dens_D), ("E", dens_E), ("SABR", dens_sabr), ("Bergomi 1F", dens_berg)]:
             lbl, col, ls, _ = styles[key]
             ax_d.plot(s_grid, dens_m, ls=ls, color=col, lw=2.0, label=lbl)
         ax_d.set_xlim(65, 140)
@@ -1179,10 +1262,13 @@ def figure_5_scenarios(
         # Colonne 2 : Convergence L1 / Martingale
         it_a = np.arange(1, len(a_l1) + 1)
         it_d = np.arange(1, len(d_l1) + 1)
+        it_e = np.arange(1, len(e_l1) + 1)
         ax_c.semilogy(it_a, a_l1, "-", color=styles["A"][1], lw=1.9, marker="o", ms=3.5, label="A : $L^1$")
         ax_c.semilogy(it_a, a_mart, "--", color=styles["A"][1], lw=1.3, alpha=0.8)
         ax_c.semilogy(it_d, d_l1, "-", color=styles["D"][1], lw=1.9, marker="s", ms=3.5, label="D : $L^1$")
         ax_c.semilogy(it_d, d_mart, "--", color=styles["D"][1], lw=1.3, alpha=0.8)
+        ax_c.semilogy(it_e, e_l1, "-", color=styles["E"][1], lw=1.9, marker="v", ms=3.5, label="E : $L^1$")
+        ax_c.semilogy(it_e, e_mart, "--", color=styles["E"][1], lw=1.3, alpha=0.8)
         ax_c.axhline(l1_sabr, color=styles["SABR"][1], ls="-.", lw=1.5, label=f"SABR $L^1$ ({l1_sabr:.2e})")
         ax_c.axhline(l1_berg, color=styles["Bergomi 1F"][1], ls=":", lw=1.7, label=f"Bergomi $L^1$ ({l1_berg:.2e})")
         ax_c.set_ylim(1e-16, 2.0)
@@ -1193,7 +1279,7 @@ def figure_5_scenarios(
         # Colonne 3 : Smile de vol implicite (%)
         ax_s.plot(k_plot, prior_ivs_plot, "--", color="#888888", lw=1.5, label=r"Prior $P^0$")
         ax_s.plot(k_plot, mkt_ivs_plot, "-x", color="#111111", lw=2.0, ms=4.5, label="Cible Marché")
-        for key, iv_m in [("A", ivs_A_plot), ("D", ivs_D_plot), ("SABR", ivs_sabr_plot), ("Bergomi 1F", ivs_berg_plot)]:
+        for key, iv_m in [("A", ivs_A_plot), ("D", ivs_D_plot), ("E", ivs_E_plot), ("SABR", ivs_sabr_plot), ("Bergomi 1F", ivs_berg_plot)]:
             lbl, col, ls, mk = styles[key]
             ax_s.plot(k_plot, iv_m, ls=ls, color=col, lw=1.9, marker=mk, ms=3.5, label=lbl)
         ax_s.set_xlim(78, 124)
@@ -1207,7 +1293,7 @@ def figure_5_scenarios(
             ax_s.legend(fontsize=8.0, loc="upper right")
 
     fig.suptitle(
-        "Calibration d'options vanilles — comparaison SABR, Bergomi 1F, A et D",
+        "Calibration d'options vanilles — comparaison SABR, Bergomi 1F, A, D et E",
         fontsize=14, fontweight="bold",
     )
     if out_file is not None:
