@@ -30,7 +30,7 @@ from typing import Dict, List
 
 import numpy as np
 
-from models.benchmarks import BENCHMARKS, RoughBergomiModel, SABRModel, bs_vega
+from models.benchmarks import BENCHMARKS, Bergomi1FModel, RoughBergomiModel, SABRModel, bs_vega
 from marketdata.market_data import ALL_DATASETS, HESTON_TRUE, S0, Dataset, load_dataset, strikes_from_density, heston_calls
 from msb.msb_common import SABRGrid, SABRParams, bs_call_price, implied_vol_call
 from msb.msb_pricing import MSBModel, glue_models
@@ -211,9 +211,9 @@ def ensure_method_D(res: Dict[str, Dict], save: bool = True) -> Dict[str, Dict]:
         need_e1_2 = "E1" in r and "D" not in r["E1"].get("double", {})
         need_e2_d = "E2" in r and "MSB (D)" not in r["E2"]
         need_e2_ds = "E2" in r and "MSB (D*)" not in r["E2"]
-        need_e2_as = "E2" in r and "MSB (A*)" not in r["E2"]
+        # need_e2_as = "E2" in r and "MSB (A*)" not in r["E2"]  # désactivé (trop lent)
         need_e2_rb = "E2" in r and "Rough Bergomi" not in r["E2"]
-        if not (need_e1_1 or need_e1_2 or need_e2_d or need_e2_ds or need_e2_as or need_e2_rb):
+        if not (need_e1_1 or need_e1_2 or need_e2_d or need_e2_ds or need_e2_rb):
             continue
         ds = load_dataset(name)
         if need_e1_1 or need_e1_2 or need_e2_d:
@@ -235,13 +235,13 @@ def ensure_method_D(res: Dict[str, Dict], save: bool = True) -> Dict[str, Dict]:
                 f"  [D*] {name}: prior={best_name} | KL={diag['dual_value']:.4f} | ESS={diag['ess_ratio']:.1%}",
                 flush=True,
             )
-        if need_e2_as:
-            e2_as = _eval_A_calibrated_prior(ds)
-            r["E2"]["MSB (A*)"] = e2_as
-            print(
-                f"  [A*] {name}: prior={e2_as['prior_used']} | KL={e2_as['kl']:.4f} ({e2_as['time']:.1f} s)",
-                flush=True,
-            )
+        # if need_e2_as:  # désactivé (trop lent)
+        #     e2_as = _eval_A_calibrated_prior(ds)
+        #     r["E2"]["MSB (A*)"] = e2_as
+        #     print(
+        #         f"  [A*] {name}: prior={e2_as['prior_used']} | KL={e2_as['kl']:.4f} ({e2_as['time']:.1f} s)",
+        #         flush=True,
+        #     )
         if need_e2_rb:
             rb = RoughBergomiModel().calibrate(ds.slices)
             r["E2"]["Rough Bergomi"] = {
@@ -398,7 +398,7 @@ def run_E2(ds: Dataset, ctx: Dict) -> Dict:
             out[m.name]["params"] = {"omega": m.omega, "k": m.k, "rho": m.rho, "xi": list(m.xis)}
         if key == "rBergomi":
             out[m.name]["params"] = {"eta": m.eta, "H": m.H, "rho": m.rho, "xi": list(m.xis)}
-    out["MSB (A*)"] = _eval_A_calibrated_prior(ds)
+    # out["MSB (A*)"] = _eval_A_calibrated_prior(ds)  # désactivé (trop lent)
     _, _, out["MSB (D*)"] = _eval_D_calibrated_prior(ds, calibrated_bench["Heston"], calibrated_bench["Bergomi1F"])
     if ds.name == "synth-heston":                       # vérité terrain connue pour les forward-start
         from models.benchmarks import HestonModel
@@ -894,6 +894,325 @@ def make_scorecard(res: Dict[str, Dict]):
             "Temps moyen (s)": round(float(np.mean(times)), 2),
         })
     return pd.DataFrame(rows)
+
+
+def figure_A_paper_style(
+    dataset_name: str = "spx",
+    nx: int = 101,
+    ny: int = 30,
+    nt: int = 60,
+    max_iter: int = 25,
+    iv_tol: float = 2e-4,
+    out_file: Optional[str] = None,
+):
+    """
+    Reproduit exactement la Figure 2 de Henry-Labordère (2019) pour le modèle A :
+      - Gauche : smiles en vol implicite (%) vs Strike / S0 pour MKT, NAKED SABR et MODEL (A).
+      - Droite : histogramme en barres des poids optimisés omega* en fin de convergence.
+    """
+    import matplotlib.pyplot as plt
+
+    ds = load_dataset(dataset_name)
+    sl = ds.slices[-1]
+    T = sl.T
+    params = replace(ds.prior, T=T)
+
+    print(f"[Figure 2 — Modèle A] Calibration sur {dataset_name} (T={T:.2f}, {len(sl.strikes)} strikes, grille {nx}x{ny}x{nt})...", flush=True)
+    A = DualHJBCalibrator(
+        params, ds.s_grid, ds.a_grid,
+        strikes=sl.strikes, target_calls=sl.target_calls,
+        nx=nx, ny=ny, nt=nt, iv_tol=iv_tol,
+    )
+    prior_ivs = ivs(A._prior_mass_x @ np.maximum(A.grid.s_nodes[:, None] - sl.strikes[None, :], 0.0), sl.strikes, T)
+    for _ in range(max_iter):
+        if A.is_converged():
+            break
+        A.iterate()
+        print(f"  iter {A.n_iter:2d} | max IV err = {A.max_iv_err() * 1e4:5.2f} bp | KL = {A.state['psi']:.4f}", flush=True)
+
+    model_ivs = A.model_ivs()
+    mkt_ivs = ds.target_ivs(len(ds.slices) - 1)
+    moneyness = sl.strikes / params.S0
+
+    _style_axes()
+    fig, (ax_s, ax_w) = plt.subplots(1, 2, figsize=(13.5, 4.6))
+
+    # Panneau gauche : Smiles (%)
+    ax_s.plot(moneyness, mkt_ivs * 100.0, "-", color="#257de0", lw=2.3, label="MKT")
+    ax_s.plot(moneyness, prior_ivs * 100.0, "-", color="#e67e22", lw=2.0, label="NAKED SABR")
+    ax_s.plot(moneyness, model_ivs * 100.0, "--", color="#27ae60", lw=2.3, label="MODEL (A)")
+    ax_s.set_title(f"{dataset_name.upper()}, T = {T:.2f} ans", fontweight="bold")
+    ax_s.set_xlabel("Strike / S0")
+    ax_s.set_ylabel("Volatilité implicite (%)")
+    ax_s.legend(fontsize=9, loc="upper right")
+
+    # Panneau droit : Poids omega*
+    idx = np.arange(1, len(A.omega) + 1)
+    ax_w.bar(idx, A.omega, color="#257de0", edgecolor="white", width=0.72)
+    ax_w.axhline(0.0, color="#444444", lw=0.9)
+    ax_w.set_xticks(idx)
+    ax_w.set_title(r"Weights ($\omega^*_\alpha$)", fontweight="bold")
+    ax_w.set_xlabel("Indice du strike $\\alpha$")
+    ax_w.set_ylabel("$\\omega^*_\\alpha$")
+
+    fig.suptitle("Calibration aux vanilles — Modèle A (style Figure 2, Henry-Labordère 2019)", fontweight="bold")
+    fig.tight_layout()
+    if out_file is not None:
+        fig.savefig(out_file, dpi=140)
+    return fig
+
+
+def figure_D_paper_style(
+    dataset_name: str = "spx",
+    n_paths: int = 60_000,
+    max_iter: int = 60,
+    iv_tol: float = 2e-4,
+    out_file: Optional[str] = None,
+):
+    """
+    Reproduit la Figure 2 de Henry-Labordère (2019) pour le modèle D (Dual MC) :
+      - Gauche : smiles en vol implicite (%) vs Strike / S0 pour MKT, NAKED SABR et MODEL (D).
+      - Droite : histogramme en barres des multiplicateurs optimisés omega* en fin de convergence.
+    """
+    import matplotlib.pyplot as plt
+
+    ds = load_dataset(dataset_name)
+    sl = ds.slices[-1]
+    T = sl.T
+    params = replace(ds.prior, T=T)
+
+    print(f"[Figure 2 — Modèle D] Calibration sur {dataset_name} (T={T:.2f}, {len(sl.strikes)} strikes, {n_paths} chemins)...", flush=True)
+    D = DualMCSolver(
+        params, [sl], ds.s_grid, ds.a_grid,
+        n_paths=n_paths, iv_tol=iv_tol,
+    )
+    D.calibrate(max_iter=max_iter, verbose=True)
+    diag = D.compute_diagnostics()
+
+    mkt_ivs = ds.target_ivs(len(ds.slices) - 1)
+    prior_ivs = ivs(D.call_prices(T, sl.strikes, prior=True), sl.strikes, T)
+    model_ivs = ivs(D.call_prices(T, sl.strikes, prior=False), sl.strikes, T)
+    moneyness = sl.strikes / params.S0
+    omega_d = D.x[: D.n_omega]
+
+    _style_axes()
+    fig, (ax_s, ax_w) = plt.subplots(1, 2, figsize=(13.5, 4.6))
+
+    # Panneau gauche : Smiles (%)
+    ax_s.plot(moneyness, mkt_ivs * 100.0, "-", color="#257de0", lw=2.3, label="MKT")
+    ax_s.plot(moneyness, prior_ivs * 100.0, "-", color="#e67e22", lw=2.0, label="NAKED SABR")
+    ax_s.plot(moneyness, model_ivs * 100.0, "--", color="#c0392b", lw=2.3, label="MODEL (D)")
+    ax_s.set_title(
+        f"{dataset_name.upper()}, T = {T:.2f} ans (ESS = {diag['ess_ratio']*100:.1f}%)",
+        fontweight="bold",
+    )
+    ax_s.set_xlabel("Strike / S0")
+    ax_s.set_ylabel("Volatilité implicite (%)")
+    ax_s.legend(fontsize=9, loc="upper right")
+
+    # Panneau droit : Poids omega*
+    idx = np.arange(1, len(omega_d) + 1)
+    ax_w.bar(idx, omega_d, color="#c0392b", edgecolor="white", width=0.72)
+    ax_w.axhline(0.0, color="#444444", lw=0.9)
+    ax_w.set_xticks(idx)
+    ax_w.set_title(r"Weights ($\omega^*_\alpha$)", fontweight="bold")
+    ax_w.set_xlabel(r"Indice du strike $\alpha$")
+    ax_w.set_ylabel(r"$\omega^*_\alpha$")
+
+    fig.suptitle("Calibration aux vanilles — Modèle D (style Figure 2, Henry-Labordère 2019)", fontweight="bold")
+    fig.tight_layout()
+    if out_file is not None:
+        fig.savefig(out_file, dpi=140)
+    return fig
+
+
+def figure_5_scenarios(
+    T: float = 0.25,
+    n_paths: int = 40_000,
+    out_file: Optional[str] = None,
+):
+    """
+    Batterie de 5 simulations (Vol Shift, Skew Négatif, Fat Tails, Bimodale, SPX Réaliste)
+    comparant uniquement : SABR original (paramétrique), Bergomi 1F, A (Dual HJB) et D (Dual MC).
+    Colonnes : (1) Densité marginale, (2) Convergence (L1 / martingale), (3) Smile de vol implicite (%).
+    """
+    import matplotlib.pyplot as plt
+    from scipy.stats import norm, t as student_t, gaussian_kde
+    from marketdata.market_data import (
+        S_GRID, A_GRID, density_from_calls, strikes_from_density, _svi_total_variance,
+    )
+    from msb.base import simulate_sabr_paths
+    from msb.msb_common import bs_call_price
+    from msb.optimizer_2marginals import MaturitySlice, calls_from_density
+
+    s_grid = S_GRID.copy()
+    a_grid = np.linspace(0.03, 0.85, 40)
+    ds_step = float(s_grid[1] - s_grid[0])
+    prior = SABRParams(S0=S0, a0=0.20, nu=0.50, rho=-0.35, T=T)
+
+    # Construction des 5 cibles normalisées sur s_grid (moyenne = S0)
+    configs = {}
+    sig1 = 0.24
+    configs["1. Vol Shift (24% vs 18%)"] = (
+        norm.pdf(np.log(s_grid / S0), loc=-0.5 * sig1 ** 2 * T, scale=sig1 * np.sqrt(T)) / s_grid
+    )
+
+    w_c, mu_c = 0.18, -0.08
+    mu_n = np.log((1.0 - w_c * np.exp(mu_c)) / (1.0 - w_c))
+    pdf_n = norm.pdf(np.log(s_grid / S0), loc=mu_n - 0.5 * 0.19 ** 2 * T, scale=0.19 * np.sqrt(T)) / s_grid
+    pdf_c = norm.pdf(np.log(s_grid / S0), loc=mu_c - 0.5 * 0.38 ** 2 * T, scale=0.38 * np.sqrt(T)) / s_grid
+    configs["2. Skew Négatif (Krach)"] = (1.0 - w_c) * pdf_n + w_c * pdf_c
+
+    df_t, scale_t = 4.0, 0.14 * np.sqrt(T)
+    raw_t = student_t.pdf(np.log(s_grid / S0) / scale_t, df=df_t) / (s_grid * scale_t)
+    raw_t /= np.sum(raw_t * ds_step)
+    mean_raw = np.sum(s_grid * raw_t * ds_step)
+    raw_t *= (S0 / mean_raw) ** ((s_grid - S0) / 10.0)
+    configs["3. Fat Tails (Smile Convexe)"] = raw_t
+
+    m_up, m_dn, sig_b = 112.0, 88.0, 0.09
+    p_up = (S0 - m_dn) / (m_up - m_dn)
+    pdf_up = norm.pdf(np.log(s_grid / m_up), loc=-0.5 * sig_b ** 2 * T, scale=sig_b * np.sqrt(T)) / s_grid
+    pdf_dn = norm.pdf(np.log(s_grid / m_dn), loc=-0.5 * sig_b ** 2 * T, scale=sig_b * np.sqrt(T)) / s_grid
+    configs["4. Bimodale (Événement Binaire)"] = p_up * pdf_up + (1.0 - p_up) * pdf_dn
+
+    ds_spx = load_dataset("spx")
+    svi_p = ds_spx.quotes[0]["svi"]
+    T_spx = ds_spx.maturities[0]
+    svi_iv = lambda KK: np.sqrt(np.maximum(_svi_total_variance(np.log(KK / S0), *svi_p), 1e-8) / T_spx)
+    configs["5. SPX Réaliste (SVI Fort Skew)"] = density_from_calls(
+        lambda KK: np.array([bs_call_price(S0, x, T, v) for x, v in zip(KK, svi_iv(KK))]),
+        T,
+    )
+
+    # Prior MC partagé (pour D et pour la densité / smile du prior)
+    S_paths, a_paths = simulate_sabr_paths(prior, [T], n_paths=n_paths, steps_per_year=200, seed=42)
+    kde_prior = gaussian_kde(S_paths[-1], bw_method=0.15)
+    dens_prior = kde_prior(s_grid)
+    dens_prior /= np.sum(dens_prior * ds_step)
+
+    k_plot = np.linspace(80.0, 122.0, 15)
+    prior_calls_plot = np.maximum(S_paths[-1][:, None] - k_plot[None, :], 0.0).mean(axis=0)
+    prior_ivs_plot = ivs(prior_calls_plot, k_plot, T) * 100.0
+
+    _style_axes()
+    fig, axes = plt.subplots(len(configs), 3, figsize=(15.5, 16.5), constrained_layout=True)
+
+    styles = {
+        "A": ("A — Dual HJB", "#27ae60", "-", "o"),
+        "D": ("D — Dual MC", "#c0392b", "-", "s"),
+        "SABR": ("SABR (Paramétrique)", "#e67e22", "-.", "D"),
+        "Bergomi 1F": ("Bergomi 1F (Paramétrique)", "#257de0", ":", "^"),
+    }
+
+    for row, (title, mu_raw) in enumerate(configs.items()):
+        mu = np.maximum(mu_raw, 1e-12)
+        mu /= np.sum(mu * ds_step)
+        strikes_c = strikes_from_density(mu, n=21)
+        calls_c = calls_from_density(s_grid, mu, strikes_c)
+        sl = MaturitySlice(T, strikes_c, calls_c, target_density=mu)
+
+        mkt_calls_plot = calls_from_density(s_grid, mu, k_plot)
+        mkt_ivs_plot = ivs(mkt_calls_plot, k_plot, T) * 100.0
+
+        print(f"[5 Scénarios] {title}...", flush=True)
+
+        # 1. Modèle A (EDP HJB)
+        t0 = time.perf_counter()
+        A = DualHJBCalibrator(prior, s_grid, a_grid, target_marginals=mu[None, :], nx=101, ny=30, nt=60, iv_tol=5e-4)
+        a_l1, a_mart = [], []
+        for _ in range(15):
+            if A.is_converged():
+                break
+            A.iterate()
+            d_a = A.compute_diagnostics()
+            a_l1.append(d_a["max_marginal_l1_err"])
+            a_mart.append(max(d_a["max_martingale_err"], 1e-16))
+            print(f"      A it {A.n_iter:2d} | maxIV={d_a['max_iv_err']*1e4:6.1f}bp | L1={d_a['max_marginal_l1_err']:.3e}", flush=True)
+        A.finalize()
+        dens_A = A.get_induced_density(0)
+        calls_A_plot = calls_from_density(s_grid, dens_A, k_plot)
+        ivs_A_plot = ivs(calls_A_plot, k_plot, T) * 100.0
+        print(f"    A ({len(a_l1)} it, maxIV={A.max_iv_err()*1e4:.1f}bp, stalled={A.stalled}) : {time.perf_counter() - t0:.1f} s", flush=True)
+
+        # 2. Modèle D (Dual MC — calibrate() en continu pour conserver la mémoire BFGS)
+        t0 = time.perf_counter()
+        D = DualMCSolver(prior, [sl], s_grid, a_grid, S_paths=S_paths, a_paths=a_paths, iv_tol=1e-4)
+        D.calibrate(max_iter=80)
+        d_l1 = [d["max_marginal_l1_err"] for d in D.history]
+        d_mart = [max(d["max_martingale_err"], 1e-16) for d in D.history]
+        dens_D = D.get_induced_density(0)
+        ivs_D_plot = ivs(D.call_prices(T, k_plot), k_plot, T) * 100.0
+        print(f"    D ({len(d_l1)} it) : {time.perf_counter() - t0:.1f} s", flush=True)
+
+        # 3. SABR (Paramétrique)
+        t0 = time.perf_counter()
+        sabr_m = SABRModel(exact_pde=False).calibrate([sl])
+        dens_sabr = density_from_calls(lambda KK: sabr_m.call_prices(T, KK), T)
+        l1_sabr = float(np.sum(np.abs(dens_sabr - mu)) * ds_step)
+        ivs_sabr_plot = ivs(sabr_m.call_prices(T, k_plot), k_plot, T) * 100.0
+        print(f"    SABR       : {time.perf_counter() - t0:.1f} s", flush=True)
+
+        # 4. Bergomi 1F (Paramétrique)
+        t0 = time.perf_counter()
+        berg_m = Bergomi1FModel(n_paths=10_000, steps_per_year=100, seed=7).calibrate([sl])
+        kde_b = gaussian_kde(berg_m.paths[berg_m.mat_idx[0]], bw_method=0.15)
+        dens_berg = kde_b(s_grid)
+        dens_berg /= np.sum(dens_berg * ds_step)
+        l1_berg = float(np.sum(np.abs(dens_berg - mu)) * ds_step)
+        ivs_berg_plot = ivs(berg_m.call_prices(T, k_plot), k_plot, T) * 100.0
+        print(f"    Bergomi 1F : {time.perf_counter() - t0:.1f} s", flush=True)
+
+        ax_d, ax_c, ax_s = axes[row]
+
+        # Colonne 1 : Densités
+        ax_d.plot(s_grid, dens_prior, "--", color="#888888", lw=1.5, label=r"Prior $P^0$")
+        ax_d.plot(s_grid, mu, "--", color="#111111", lw=2.0, label="Cible Marché")
+        for key, dens_m in [("A", dens_A), ("D", dens_D), ("SABR", dens_sabr), ("Bergomi 1F", dens_berg)]:
+            lbl, col, ls, _ = styles[key]
+            ax_d.plot(s_grid, dens_m, ls=ls, color=col, lw=2.0, label=lbl)
+        ax_d.set_xlim(65, 140)
+        ax_d.set_title(f"{title} — Densité", fontweight="bold", fontsize=10.5)
+        if row == len(configs) - 1:
+            ax_d.set_xlabel("Spot $S_T$")
+
+        # Colonne 2 : Convergence L1 / Martingale
+        it_a = np.arange(1, len(a_l1) + 1)
+        it_d = np.arange(1, len(d_l1) + 1)
+        ax_c.semilogy(it_a, a_l1, "-", color=styles["A"][1], lw=1.9, marker="o", ms=3.5, label="A : $L^1$")
+        ax_c.semilogy(it_a, a_mart, "--", color=styles["A"][1], lw=1.3, alpha=0.8)
+        ax_c.semilogy(it_d, d_l1, "-", color=styles["D"][1], lw=1.9, marker="s", ms=3.5, label="D : $L^1$")
+        ax_c.semilogy(it_d, d_mart, "--", color=styles["D"][1], lw=1.3, alpha=0.8)
+        ax_c.axhline(l1_sabr, color=styles["SABR"][1], ls="-.", lw=1.5, label=f"SABR $L^1$ ({l1_sabr:.2e})")
+        ax_c.axhline(l1_berg, color=styles["Bergomi 1F"][1], ls=":", lw=1.7, label=f"Bergomi $L^1$ ({l1_berg:.2e})")
+        ax_c.set_ylim(1e-16, 2.0)
+        ax_c.set_title("Convergence (plein : $L^1$ marginale, tirets : martingale)", fontweight="bold", fontsize=10.0)
+        if row == len(configs) - 1:
+            ax_c.set_xlabel("Itération")
+
+        # Colonne 3 : Smile de vol implicite (%)
+        ax_s.plot(k_plot, prior_ivs_plot, "--", color="#888888", lw=1.5, label=r"Prior $P^0$")
+        ax_s.plot(k_plot, mkt_ivs_plot, "-x", color="#111111", lw=2.0, ms=4.5, label="Cible Marché")
+        for key, iv_m in [("A", ivs_A_plot), ("D", ivs_D_plot), ("SABR", ivs_sabr_plot), ("Bergomi 1F", ivs_berg_plot)]:
+            lbl, col, ls, mk = styles[key]
+            ax_s.plot(k_plot, iv_m, ls=ls, color=col, lw=1.9, marker=mk, ms=3.5, label=lbl)
+        ax_s.set_xlim(78, 124)
+        ax_s.set_title("Smile de volatilité implicite (%)", fontweight="bold", fontsize=10.5)
+        if row == len(configs) - 1:
+            ax_s.set_xlabel("Strike $K$")
+
+        if row == 0:
+            ax_d.legend(fontsize=8.0, loc="upper right")
+            ax_c.legend(fontsize=7.5, loc="lower left", ncol=2)
+            ax_s.legend(fontsize=8.0, loc="upper right")
+
+    fig.suptitle(
+        "Calibration d'options vanilles — comparaison SABR, Bergomi 1F, A et D",
+        fontsize=14, fontweight="bold",
+    )
+    if out_file is not None:
+        fig.savefig(out_file, dpi=140)
+    return fig
 
 
 def build_report():
