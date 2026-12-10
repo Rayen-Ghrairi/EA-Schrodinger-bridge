@@ -1167,11 +1167,11 @@ def figure_5_scenarios(
     styles = {
         "A": ("A — Dual HJB", "#27ae60", "-", "o"),
         "D": ("D — Dual MC", "#c0392b", "-", "s"),
-        "E": ("E — Cole-Hopf + Sinkhorn", "#8e44ad", "--", "v"),
         "SABR": ("SABR (Paramétrique)", "#e67e22", "-.", "D"),
         "Bergomi 1F": ("Bergomi 1F (Paramétrique)", "#257de0", ":", "^"),
     }
 
+    summary_rows = []
     for row, (title, mu_raw) in enumerate(configs.items()):
         mu = np.maximum(mu_raw, 1e-12)
         mu /= np.sum(mu * ds_step)
@@ -1195,63 +1195,75 @@ def figure_5_scenarios(
             d_a = A.compute_diagnostics()
             a_l1.append(d_a["max_marginal_l1_err"])
             a_mart.append(max(d_a["max_martingale_err"], 1e-16))
-            print(f"      A it {A.n_iter:2d} | maxIV={d_a['max_iv_err']*1e4:6.1f}bp | L1={d_a['max_marginal_l1_err']:.3e}", flush=True)
         A.finalize()
+        t_a = time.perf_counter() - t0
         dens_A = A.get_induced_density(0)
         calls_A_plot = calls_from_density(s_grid, dens_A, k_plot)
         ivs_A_plot = ivs(calls_A_plot, k_plot, T) * 100.0
-        print(f"    A ({len(a_l1)} it, maxIV={A.max_iv_err()*1e4:.1f}bp, stalled={A.stalled}) : {time.perf_counter() - t0:.1f} s", flush=True)
+        err_a_bp = (ivs_A_plot - mkt_ivs_plot) * 100.0
+        d_a_fin = A.compute_diagnostics()
+        print(f"    A ({len(a_l1)} it, mart={d_a_fin['max_martingale_err']:.2e}, maxIV={A.max_iv_err()*1e4:.1f}bp) : {t_a:.1f} s", flush=True)
 
-        # 2. Modèle D (Dual MC — calibrate() en continu pour conserver la mémoire BFGS)
+        # 2. Modèle D (Dual MC + projection martingale exacte par Newton)
         t0 = time.perf_counter()
         D = DualMCSolver(prior, [sl], s_grid, a_grid, S_paths=S_paths, a_paths=a_paths, iv_tol=1e-4)
         D.calibrate(max_iter=80)
+        t_d = time.perf_counter() - t0
         d_l1 = [d["max_marginal_l1_err"] for d in D.history]
         d_mart = [max(d["max_martingale_err"], 1e-16) for d in D.history]
         dens_D = D.get_induced_density(0)
         ivs_D_plot = ivs(D.call_prices(T, k_plot), k_plot, T) * 100.0
-        print(f"    D ({len(d_l1)} it) : {time.perf_counter() - t0:.1f} s", flush=True)
+        err_d_bp = (ivs_D_plot - mkt_ivs_plot) * 100.0
+        d_d_fin = D.compute_diagnostics()
+        print(f"    D ({len(d_l1)} it, mart={d_d_fin['max_martingale_err']:.2e}, maxIV={d_d_fin['max_iv_err']*1e4:.1f}bp) : {t_d:.1f} s", flush=True)
 
         # 3. SABR (Paramétrique)
         t0 = time.perf_counter()
         sabr_m = SABRModel(exact_pde=False).calibrate([sl])
+        t_s = time.perf_counter() - t0
         dens_sabr = density_from_calls(lambda KK: sabr_m.call_prices(T, KK), T)
         l1_sabr = float(np.sum(np.abs(dens_sabr - mu)) * ds_step)
+        mart_sabr = float(abs(np.sum(s_grid * dens_sabr * ds_step) - S0))
         ivs_sabr_plot = ivs(sabr_m.call_prices(T, k_plot), k_plot, T) * 100.0
-        print(f"    SABR       : {time.perf_counter() - t0:.1f} s", flush=True)
+        err_s_bp = (ivs_sabr_plot - mkt_ivs_plot) * 100.0
+        print(f"    SABR       : {t_s:.1f} s", flush=True)
 
         # 4. Bergomi 1F (Paramétrique)
         t0 = time.perf_counter()
         berg_m = Bergomi1FModel(n_paths=10_000, steps_per_year=100, seed=7).calibrate([sl])
+        t_b = time.perf_counter() - t0
         kde_b = gaussian_kde(berg_m.paths[berg_m.mat_idx[0]], bw_method=0.15)
         dens_berg = kde_b(s_grid)
         dens_berg /= np.sum(dens_berg * ds_step)
         l1_berg = float(np.sum(np.abs(dens_berg - mu)) * ds_step)
+        mart_berg = float(abs(np.mean(berg_m.paths[berg_m.mat_idx[0]]) - S0))
         ivs_berg_plot = ivs(berg_m.call_prices(T, k_plot), k_plot, T) * 100.0
-        print(f"    Bergomi 1F : {time.perf_counter() - t0:.1f} s", flush=True)
+        err_b_bp = (ivs_berg_plot - mkt_ivs_plot) * 100.0
+        print(f"    Bergomi 1F : {t_b:.1f} s", flush=True)
 
-        # 5. Modèle E (Cole-Hopf + Sinkhorn, HL19 §3.3.1)
-        t0 = time.perf_counter()
-        E = ColeHopfSinkhornPDE(prior, s_grid, a_grid, mu[None, :], nx=101, ny=30, nt=60)
-        e_l1, e_mart = [], []
-        for _ in range(60):
-            if E.is_converged():
-                break
-            E.iterate()
-            d_e = E.compute_diagnostics()
-            e_l1.append(d_e["max_marginal_l1_err"])
-            e_mart.append(max(d_e["max_martingale_err"], 1e-16))
-        E.finalize()
-        dens_E = E.get_induced_density(0)
-        ivs_E_plot = ivs(E.call_prices(T, k_plot), k_plot, T) * 100.0
-        print(f"    E ({len(e_l1)} it, stalled={E.stalled}) : {time.perf_counter() - t0:.1f} s", flush=True)
+        for m_name, err_bp, l1_val, m_err, t_sec in [
+            ("A — Dual HJB", err_a_bp, d_a_fin["max_marginal_l1_err"], d_a_fin["max_martingale_err"], t_a),
+            ("D — Dual MC", err_d_bp, d_d_fin["max_marginal_l1_err"], d_d_fin["max_martingale_err"], t_d),
+            ("SABR", err_s_bp, l1_sabr, mart_sabr, t_s),
+            ("Bergomi 1F", err_b_bp, l1_berg, mart_berg, t_b),
+        ]:
+            v = err_bp[np.isfinite(err_bp)]
+            summary_rows.append({
+                "Scénario": title,
+                "Modèle": m_name,
+                "RMSE IV (bp)": float(np.sqrt(np.mean(v**2))) if len(v) else np.nan,
+                "Max IV (bp)": float(np.max(np.abs(v))) if len(v) else np.nan,
+                "L1 Densité": float(l1_val),
+                "Err. Martingale": float(m_err),
+                "Temps (s)": float(t_sec),
+            })
 
         ax_d, ax_c, ax_s = axes[row]
 
         # Colonne 1 : Densités
         ax_d.plot(s_grid, dens_prior, "--", color="#888888", lw=1.5, label=r"Prior $P^0$")
         ax_d.plot(s_grid, mu, "--", color="#111111", lw=2.0, label="Cible Marché")
-        for key, dens_m in [("A", dens_A), ("D", dens_D), ("E", dens_E), ("SABR", dens_sabr), ("Bergomi 1F", dens_berg)]:
+        for key, dens_m in [("A", dens_A), ("D", dens_D), ("SABR", dens_sabr), ("Bergomi 1F", dens_berg)]:
             lbl, col, ls, _ = styles[key]
             ax_d.plot(s_grid, dens_m, ls=ls, color=col, lw=2.0, label=lbl)
         ax_d.set_xlim(65, 140)
@@ -1262,13 +1274,10 @@ def figure_5_scenarios(
         # Colonne 2 : Convergence L1 / Martingale
         it_a = np.arange(1, len(a_l1) + 1)
         it_d = np.arange(1, len(d_l1) + 1)
-        it_e = np.arange(1, len(e_l1) + 1)
         ax_c.semilogy(it_a, a_l1, "-", color=styles["A"][1], lw=1.9, marker="o", ms=3.5, label="A : $L^1$")
-        ax_c.semilogy(it_a, a_mart, "--", color=styles["A"][1], lw=1.3, alpha=0.8)
+        ax_c.semilogy(it_a, a_mart, "--", color=styles["A"][1], lw=1.4, alpha=0.85, label="A : martingale")
         ax_c.semilogy(it_d, d_l1, "-", color=styles["D"][1], lw=1.9, marker="s", ms=3.5, label="D : $L^1$")
-        ax_c.semilogy(it_d, d_mart, "--", color=styles["D"][1], lw=1.3, alpha=0.8)
-        ax_c.semilogy(it_e, e_l1, "-", color=styles["E"][1], lw=1.9, marker="v", ms=3.5, label="E : $L^1$")
-        ax_c.semilogy(it_e, e_mart, "--", color=styles["E"][1], lw=1.3, alpha=0.8)
+        ax_c.semilogy(it_d, d_mart, "--", color=styles["D"][1], lw=1.4, alpha=0.85, label="D : martingale")
         ax_c.axhline(l1_sabr, color=styles["SABR"][1], ls="-.", lw=1.5, label=f"SABR $L^1$ ({l1_sabr:.2e})")
         ax_c.axhline(l1_berg, color=styles["Bergomi 1F"][1], ls=":", lw=1.7, label=f"Bergomi $L^1$ ({l1_berg:.2e})")
         ax_c.set_ylim(1e-16, 2.0)
@@ -1279,7 +1288,7 @@ def figure_5_scenarios(
         # Colonne 3 : Smile de vol implicite (%)
         ax_s.plot(k_plot, prior_ivs_plot, "--", color="#888888", lw=1.5, label=r"Prior $P^0$")
         ax_s.plot(k_plot, mkt_ivs_plot, "-x", color="#111111", lw=2.0, ms=4.5, label="Cible Marché")
-        for key, iv_m in [("A", ivs_A_plot), ("D", ivs_D_plot), ("E", ivs_E_plot), ("SABR", ivs_sabr_plot), ("Bergomi 1F", ivs_berg_plot)]:
+        for key, iv_m in [("A", ivs_A_plot), ("D", ivs_D_plot), ("SABR", ivs_sabr_plot), ("Bergomi 1F", ivs_berg_plot)]:
             lbl, col, ls, mk = styles[key]
             ax_s.plot(k_plot, iv_m, ls=ls, color=col, lw=1.9, marker=mk, ms=3.5, label=lbl)
         ax_s.set_xlim(78, 124)
@@ -1289,16 +1298,307 @@ def figure_5_scenarios(
 
         if row == 0:
             ax_d.legend(fontsize=8.0, loc="upper right")
-            ax_c.legend(fontsize=7.5, loc="lower left", ncol=2)
+            ax_c.legend(fontsize=7.2, loc="lower left", ncol=2)
             ax_s.legend(fontsize=8.0, loc="upper right")
 
     fig.suptitle(
-        "Calibration d'options vanilles — comparaison SABR, Bergomi 1F, A, D et E",
+        "Calibration d'options vanilles — comparaison SABR, Bergomi 1F, A et D",
         fontsize=14, fontweight="bold",
     )
     if out_file is not None:
         fig.savefig(out_file, dpi=140)
-    return fig
+    import pandas as pd
+    return fig, pd.DataFrame(summary_rows)
+
+
+def figure_sanity_tests_AD(
+    dataset_name: str = "spx",
+    nx: int = 101,
+    ny: int = 30,
+    nt: int = 60,
+    n_paths: int = 60_000,
+    out_file: Optional[str] = None,
+):
+    """
+    Sanity tests graphiques explicites pour les modèles A (Dual HJB) et D (Dual MC) :
+      (1) Contrainte de martingale : E[S_t] - S0 pour A sur [0, T] + martingale conditionnelle
+          E[S_{T2} - S_{T1} | S_{T1} in B_k] par déciles pour D (avec erreur terminale précision machine).
+      (2) Contrainte de marginale : densité terminale p*(S_T) vs cible marché et prior P^0 (L^1 et KS).
+      (3) Calibration du smile et du skew : volatilité implicite (%) + pente de skew ATM.
+      (4) Convergence (erreur IV en bp et erreur martingale en échelle log).
+    """
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    from msb.msb_common import martingale_projection
+
+    ds = load_dataset(dataset_name)
+    sl_last = ds.slices[-1]
+    T = sl_last.T
+    params_A = replace(ds.prior, T=T)
+
+    # --- 1. Calibration Modèle A (1 maturité T_2) ---
+    print(f"[Sanity Tests A & D] Calibration A sur {dataset_name} (T={T:.2f})...", flush=True)
+    A = DualHJBCalibrator(
+        params_A, ds.s_grid, ds.a_grid,
+        target_marginals=ds.densities[-1][None, :],
+        strikes=sl_last.strikes, target_calls=sl_last.target_calls,
+        nx=nx, ny=ny, nt=nt, iv_tol=2e-4,
+    )
+    a_iv_hist, a_mart_hist = [], []
+    for _ in range(25):
+        if A.is_converged():
+            break
+        A.iterate()
+        d_a = A.compute_diagnostics()
+        a_iv_hist.append(d_a["max_iv_err"] * 1e4)
+        a_mart_hist.append(max(d_a["max_martingale_err"], 1e-16))
+    A.finalize()
+    proj_A = martingale_projection(A.grid, A.payoffs @ A.omega, store_levels=True)
+    mean_St_A = np.array([float(A.grid.s_nodes @ A.grid.x_marginal(lv)) for lv in proj_A["levels"]])
+    mart_traj_A = mean_St_A - params_A.S0
+
+    # --- 2. Calibration Modèle D (multi-maturités T_1, T_2 pour tester aussi la martingale conditionnelle) ---
+    print(f"[Sanity Tests A & D] Calibration D sur {dataset_name} ({len(ds.slices)} maturités, {n_paths} chemins)...", flush=True)
+    D = DualMCSolver.from_dataset(ds, n_paths=n_paths, iv_tol=1e-4)
+    D.calibrate(max_iter=80)
+    d_iv_hist = [d["max_iv_err"] * 1e4 for d in D.history]
+    d_mart_hist = [max(d["max_martingale_err"], 1e-16) for d in D.history]
+
+    # Martingale conditionnelle de D : E_{P*}[S_{T2} - S_{T1} | S_{T1} in B_k] sur 8 quantiles
+    S1 = D.S_paths[1]
+    dS2 = D.S_paths[2] - D.S_paths[1]
+    edges = np.quantile(S1, np.linspace(0.05, 0.95, 9))
+    bin_centers, cond_means = [], []
+    for b in range(len(edges) - 1):
+        m_bin = (S1 >= edges[b]) & (S1 < edges[b + 1])
+        w_bin = D.weights[m_bin]
+        sw = float(np.sum(w_bin))
+        if sw > 0:
+            bin_centers.append(0.5 * (edges[b] + edges[b + 1]))
+            cond_means.append(float(np.sum(w_bin * dS2[m_bin]) / sw))
+
+    # --- Densités, CDF, Smiles et Skew ATM ---
+    s_grid = ds.s_grid
+    ds_step = float(s_grid[1] - s_grid[0])
+    mu_tgt = ds.densities[-1]
+    dens_prior = A.get_induced_density(0, prior=True)
+    dens_A = A.get_induced_density(0, prior=False)
+    dens_D = D.get_induced_density(len(ds.slices) - 1, prior=False)
+
+    def ks_dist(p, q):
+        return float(np.max(np.abs(np.cumsum(p - q) * ds_step)))
+
+    l1_A = float(np.sum(np.abs(dens_A - mu_tgt)) * ds_step)
+    l1_D = float(np.sum(np.abs(dens_D - mu_tgt)) * ds_step)
+    ks_A, ks_D = ks_dist(dens_A, mu_tgt), ks_dist(dens_D, mu_tgt)
+
+    K = sl_last.strikes
+    moneyness = K / params_A.S0
+    mkt_iv = ds.target_ivs(len(ds.slices) - 1) * 100.0
+    prior_iv = ivs(A.call_prices(T, K, prior=True), K, T) * 100.0
+    a_iv = ivs(A.call_prices(T, K, prior=False), K, T) * 100.0
+    d_iv = ivs(D.call_prices(T, K, prior=False), K, T) * 100.0
+
+    def atm_skew(iv_pct):
+        logm = np.log(moneyness)
+        near = np.argsort(np.abs(logm))[:5]
+        return float(np.polyfit(logm[near], iv_pct[near], 1)[0])
+
+    skew_mkt, skew_p, skew_a, skew_d = atm_skew(mkt_iv), atm_skew(prior_iv), atm_skew(a_iv), atm_skew(d_iv)
+    d_a_fin = A.compute_diagnostics()
+    d_d_fin = D.compute_diagnostics()
+
+    _style_axes()
+    fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.5), constrained_layout=True)
+
+    # Panel (0, 0) : Martingale (trajectoire E[S_t]-S0 de A + martingale conditionnelle de D)
+    ax = axes[0, 0]
+    ax.bar(bin_centers, cond_means, width=2.2, color="#c0392b", alpha=0.75, edgecolor="white",
+           label=r"D : $\mathbb{E}^{P^*}[S_{T_2}-S_{T_1} \mid S_{T_1}\in B_k]$")
+    ax.axhline(0.0, color="#111111", lw=1.1)
+    ax.set_xlabel(r"Tranche de spot $S_{T_1}$")
+    ax.set_ylabel(r"Résidu martingale conditionnel (unités de $S_0$)")
+    ax.set_title("1. Sanity Test Martingale (conditionnelle & globale)", fontweight="bold")
+    ax.legend(fontsize=8.5, loc="upper left")
+    txt_mart = (
+        f"Erreur globale $|E[S_T]-S_0|$ :\n"
+        f"  • A (EDP) : {d_a_fin['max_martingale_err']:.2e}\n"
+        f"    max$_t |E[S_t]-S_0|$ = {np.max(np.abs(mart_traj_A)):.2e}\n"
+        f"  • D (MC)  : {d_d_fin['max_martingale_err']:.2e}"
+    )
+    ax.text(0.98, 0.96, txt_mart, transform=ax.transAxes, ha="right", va="top", fontsize=8.5,
+            bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f9fa", edgecolor="#cccccc"))
+
+    # Panel (0, 1) : Contrainte de Marginale (Densité)
+    ax = axes[0, 1]
+    ax.plot(s_grid, dens_prior, "--", color="#888888", lw=1.6, label=r"Prior $P^0$ (SABR nu)")
+    ax.plot(s_grid, mu_tgt, "-", color="#111111", lw=2.3, label="Cible Marché (SVI)")
+    ax.plot(s_grid, dens_A, "-", color="#27ae60", lw=2.0, label=f"Modèle A ($L^1$={l1_A:.3f}, KS={ks_A:.3f})")
+    ax.plot(s_grid, dens_D, "--", color="#c0392b", lw=2.0, label=f"Modèle D ($L^1$={l1_D:.3f}, KS={ks_D:.3f})")
+    ax.set_xlim(65, 135)
+    ax.set_xlabel("Spot terminal $S_T$")
+    ax.set_ylabel("Densité $p^*(S_T)$")
+    ax.set_title("2. Sanity Test Marginale (Densité terminale)", fontweight="bold")
+    ax.legend(fontsize=8.5, loc="upper left")
+
+    # Panel (1, 0) : Smile & Skew
+    ax = axes[1, 0]
+    ax.plot(moneyness, prior_iv, "--", color="#888888", lw=1.7, label=f"Prior SABR (skew={skew_p:.1f})")
+    ax.plot(moneyness, mkt_iv, "-o", color="#111111", lw=2.2, ms=4.0, label=f"Marché SPX (skew={skew_mkt:.1f})")
+    ax.plot(moneyness, a_iv, "-", color="#27ae60", lw=2.1, label=f"Modèle A (skew={skew_a:.1f}, max={d_a_fin['max_iv_err']*1e4:.1f} bp)")
+    ax.plot(moneyness, d_iv, "--", color="#c0392b", lw=2.1, label=f"Modèle D (skew={skew_d:.1f}, max={d_d_fin['max_iv_err']*1e4:.1f} bp)")
+    ax.set_xlabel("Strike / $S_0$")
+    ax.set_ylabel("Volatilité implicite (%)")
+    ax.set_title("3. Sanity Test Smile & Skew ATM", fontweight="bold")
+    ax.legend(fontsize=8.3, loc="upper right")
+
+    # Panel (1, 1) : Convergence (IV & Martingale en échelle log)
+    ax = axes[1, 1]
+    ax.semilogy(np.arange(1, len(a_iv_hist) + 1), a_iv_hist, "-o", color="#27ae60", ms=3.5, lw=1.9, label="A : Max IV err (bp)")
+    ax.semilogy(np.arange(1, len(d_iv_hist) + 1), d_iv_hist, "-s", color="#c0392b", ms=3.0, lw=1.9, label="D : Max IV err (bp)")
+    ax.semilogy(np.arange(1, len(a_mart_hist) + 1), a_mart_hist, "--", color="#27ae60", lw=1.5, alpha=0.85, label=r"A : $|E[S_T]-S_0|$")
+    ax.semilogy(np.arange(1, len(d_mart_hist) + 1), d_mart_hist, "--", color="#c0392b", lw=1.5, alpha=0.85, label=r"D : $|E[\Delta S_i]|$")
+    ax.axhline(1.0, color="#555555", ls=":", lw=1.0, label="Seuil 1 bp")
+    ax.set_ylim(1e-16, 2e3)
+    ax.set_xlabel("Itération")
+    ax.set_ylabel("Erreur (échelle log)")
+    ax.set_title("4. Convergence : Calibration IV & Contrainte Martingale", fontweight="bold")
+    ax.legend(fontsize=8.0, loc="lower left", ncol=2)
+
+    fig.suptitle(f"Sanity Tests complets — Modèles A (Dual HJB) et D (Dual MC) sur {dataset_name.upper()}", fontsize=13.5, fontweight="bold")
+    if out_file is not None:
+        fig.savefig(out_file, dpi=140)
+
+    sanity_df = pd.DataFrame([
+        {
+            "Modèle": "A — Dual HJB (EDP)",
+            "Err. Martingale": d_a_fin["max_martingale_err"],
+            "L1 Densité": l1_A,
+            "KS CDF": ks_A,
+            "Max IV (bp)": d_a_fin["max_iv_err"] * 1e4,
+            "Skew ATM": skew_a,
+            "Skew Marché": skew_mkt,
+            "KL": d_a_fin["dual_value"],
+            "ESS (%)": np.nan,
+        },
+        {
+            "Modèle": "D — Dual MC (Guyon/HL19)",
+            "Err. Martingale": d_d_fin["max_martingale_err"],
+            "L1 Densité": l1_D,
+            "KS CDF": ks_D,
+            "Max IV (bp)": d_d_fin["max_iv_err"] * 1e4,
+            "Skew ATM": skew_d,
+            "Skew Marché": skew_mkt,
+            "KL": d_d_fin["dual_value"],
+            "ESS (%)": d_d_fin["ess_ratio"] * 100.0,
+        },
+    ])
+    return fig, sanity_df
+
+
+def figure_real_spx_comparison(
+    res: Dict[str, Dict],
+    out_file: Optional[str] = None,
+):
+    """
+    Comparaison focalisée sur données réelles SPX (2 maturités) entre les 4 modèles du rapport :
+    SABR (Paramétrique), Bergomi 1F, MSB (A2 — EDP) et MSB (D — Dual MC).
+      - Haut : smiles réels à T1 et T2 sur le spread Bid–Ask du marché.
+      - Bas gauche : RMSE hors-échantillon (bp) et % de cotations dans le spread Bid–Ask.
+      - Bas droite : smile forward-start T1 -> T2 (risque de modèle hors vanilles).
+    """
+    import matplotlib.pyplot as plt
+    import pandas as pd
+
+    ds = load_dataset("spx")
+    E2 = res["spx"]["E2"]
+
+    # Ajoute SABR paramétrique calibré sur les 2 maturités SPX pour comparaison directe
+    sabr_m = SABRModel(exact_pde=False).calibrate(ds.slices)
+    sabr_rep = {
+        **model_report(ds, sabr_m.call_prices, sabr_m.forward_start),
+        "time": sabr_m.calib_time,
+    }
+
+    models_data = [
+        ("MSB (A2 — EDP)", E2["MSB (A2)"], "#27ae60", "-"),
+        ("MSB (D — Dual MC)", E2["MSB (D)"], "#c0392b", "--"),
+        ("SABR (Paramétrique)", sabr_rep, "#e67e22", "-."),
+        ("Bergomi 1F", E2["Bergomi 1F"], "#257de0", ":"),
+    ]
+
+    _style_axes()
+    fig, axes = plt.subplots(2, 2, figsize=(14.5, 9.2), constrained_layout=True)
+
+    # Haut : T1 et T2 sur le spread Bid-Ask réel
+    for i in range(2):
+        ax = axes[0, i]
+        q = ds.quotes[i]
+        k_q = q["k"]
+        ax.fill_between(k_q, q["iv_bid"] * 100.0, q["iv_ask"] * 100.0,
+                        color="#dfe6e9", alpha=0.9, label="Spread Bid–Ask SPX")
+        ax.plot(k_q, q["iv_mid"] * 100.0, "k.", ms=2.5, alpha=0.6, label="Mid SPX")
+        band = oos_strikes(ds, i)
+        sel = (k_q >= band[0]) & (k_q <= band[-1])
+        k_eval = k_q[sel]
+        t_oos = q["iv_mid"][sel] * 100.0
+        for lbl, rep, col, ls in models_data:
+            m_iv = t_oos + rep["per_T"][i]["err_oos"] / 100.0
+            ax.plot(k_eval, m_iv, ls=ls, color=col, lw=2.2, label=lbl)
+        ax.set_title(f"SPX réel — Smile à $T_{i+1} = {ds.maturities[i]:.2f}$ an", fontweight="bold")
+        ax.set_xlabel("Strike normalisé (Forward = 100)")
+        ax.set_ylabel("Volatilité implicite (%)")
+        ax.legend(fontsize=8.3, loc="upper right")
+
+    # Bas gauche : RMSE OOS & % dans le Bid-Ask
+    ax = axes[1, 0]
+    labels = [m[0] for m in models_data]
+    rmse_oos = [0.5 * (m[1]["per_T"][0]["oos"]["rmse_bp"] + m[1]["per_T"][1]["oos"]["rmse_bp"]) for m in models_data]
+    in_ba = [50.0 * (m[1]["per_T"][0]["quotes"]["in_spread"] + m[1]["per_T"][1]["quotes"]["in_spread"]) for m in models_data]
+    x = np.arange(len(labels))
+    w = 0.36
+    bars1 = ax.bar(x - w / 2, rmse_oos, width=w, color=[m[2] for m in models_data], alpha=0.9, label="RMSE OOS (bp)")
+    ax2 = ax.twinx()
+    bars2 = ax2.bar(x + w / 2, in_ba, width=w, color="#34495e", alpha=0.45, hatch="//", label="% dans Bid–Ask")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=8.8)
+    ax.set_ylabel("RMSE hors-échantillon (bp)")
+    ax2.set_ylabel("Cotations dans le Bid–Ask (%)")
+    ax2.set_ylim(0, 110)
+    ax.set_title("SPX réel — Précision hors-échantillon & couverture Bid–Ask", fontweight="bold")
+    for b in bars1:
+        ax.text(b.get_x() + b.get_width() / 2, b.get_height(), f"{b.get_height():.1f}", ha="center", va="bottom", fontsize=8)
+    for b in bars2:
+        ax2.text(b.get_x() + b.get_width() / 2, b.get_height(), f"{b.get_height():.0f}%", ha="center", va="bottom", fontsize=8)
+    ax.legend(loc="upper left", fontsize=8.3)
+    ax2.legend(loc="upper right", fontsize=8.3)
+
+    # Bas droite : Forward-start smile T1 -> T2
+    ax = axes[1, 1]
+    for lbl, rep, col, ls in models_data:
+        ax.plot(FS_KS * 100.0, rep["fs_vols"] * 100.0, ls=ls, color=col, lw=2.2, marker="o", ms=4.0, label=lbl)
+    ax.set_title(f"SPX réel — Smile Forward-Start ($T_1={ds.maturities[0]:.2f} \\to T_2={ds.maturities[1]:.2f}$)", fontweight="bold")
+    ax.set_xlabel("Strike relatif forward ($100 \\times k$)")
+    ax.set_ylabel("Volatilité forward implicite (%)")
+    ax.legend(fontsize=8.5, loc="upper right")
+
+    fig.suptitle("Évaluation sur données réelles S&P 500 — SABR, Bergomi 1F, MSB (A2) et MSB (D)", fontsize=13.5, fontweight="bold")
+    if out_file is not None:
+        fig.savefig(out_file, dpi=140)
+
+    rows = []
+    for lbl, rep, _, _ in models_data:
+        rows.append({
+            "Modèle": lbl,
+            "RMSE in T1 (bp)": rep["per_T"][0]["in"]["rmse_bp"],
+            "RMSE in T2 (bp)": rep["per_T"][1]["in"]["rmse_bp"],
+            "RMSE oos T1 (bp)": rep["per_T"][0]["oos"]["rmse_bp"],
+            "RMSE oos T2 (bp)": rep["per_T"][1]["oos"]["rmse_bp"],
+            "% Bid-Ask (moy.)": 50.0 * (rep["per_T"][0]["quotes"]["in_spread"] + rep["per_T"][1]["quotes"]["in_spread"]),
+            "Fwd ATM (%)": rep["fs_vols"][3] * 100.0,
+            "Temps (s)": rep["time"],
+        })
+    return fig, pd.DataFrame(rows)
 
 
 def build_report():

@@ -184,10 +184,11 @@ class DualMCSolver(BaseMSBCalibrator):
         log_mean_exp = m_max + float(np.log(sum_exp / self.M))
         omega = x[: self.n_omega]
         dual_raw = log_mean_exp + float(omega @ self._C_tgt)
-        obj = dual_raw + 0.5 * self.reg * float(x @ x)
+        # Régularisation L2 uniquement sur omega (jamais sur theta) pour ne pas biaiser la martingale
+        obj = dual_raw + 0.5 * self.reg * float(omega @ omega)
 
-        grad = -(w @ self._X_dual) + self.reg * x
-        grad[: self.n_omega] += self._C_tgt
+        grad = -(w @ self._X_dual)
+        grad[: self.n_omega] += self._C_tgt + self.reg * omega
         return obj, grad, w, -dual_raw
 
     def _apply_x(self, x: np.ndarray) -> None:
@@ -195,6 +196,58 @@ class DualMCSolver(BaseMSBCalibrator):
         _, _, w, kl = self._obj_and_grad(self.x)
         self.weights = w
         self._last_kl = float(kl)
+
+    def project_martingale(self, tol: float = 1e-14, max_newton: int = 25) -> float:
+        """
+        Projection entropique de Newton sur les multiplicateurs martingale theta (omega fixé) :
+            min_theta  ln E^0[ exp(-G omega - H theta) ]
+        Annule exactement E_{P*}[H_k Delta S_i] = 0 (et donc E_{P*}[Delta S_i] = 0) à la
+        précision machine (~1e-14–1e-16), analogue à l'étape martingale de Sinkhorn dans C.
+        """
+        omega = self.x[: self.n_omega]
+        theta = self.x[self.n_omega :].copy()
+        base_exp = -(self._G_mat @ omega)
+        H = self._H_mat
+
+        def eval_theta(th):
+            ex = base_exp - (H @ th)
+            m = float(np.max(ex))
+            es = np.exp(np.clip(ex - m, -500.0, 0.0))
+            s = float(np.sum(es))
+            w_loc = es / s
+            val = m + float(np.log(s / self.M))
+            mean_h = w_loc @ H
+            return val, mean_h, w_loc
+
+        val, mean_h, w_loc = eval_theta(theta)
+        for _ in range(max_newton):
+            if float(np.max(np.abs(mean_h))) < tol:
+                break
+            Hc = H - mean_h[None, :]
+            cov = Hc.T @ (w_loc[:, None] * Hc)
+            reg_h = max(1e-15 * float(np.trace(cov)) / max(self.n_theta, 1), 1e-18)
+            try:
+                # Minimise val(th) : grad = -mean_h, Hess = cov => step = cov^{-1} mean_h
+                step = np.linalg.solve(cov + reg_h * np.eye(self.n_theta), mean_h)
+            except np.linalg.LinAlgError:
+                break
+            alpha = 1.0
+            accepted = False
+            for _ in range(12):
+                th_try = np.clip(theta + alpha * step, -self.param_bound, self.param_bound)
+                val_try, mean_try, w_try = eval_theta(th_try)
+                if np.isfinite(val_try) and val_try <= val + 1e-14:
+                    theta, val, mean_h, w_loc = th_try, val_try, mean_try, w_try
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+
+        x_new = self.x.copy()
+        x_new[self.n_omega :] = theta
+        self._apply_x(x_new)
+        return float(np.max(np.abs(mean_h)))
 
     def iterate(self) -> None:
         if self.is_converged():
@@ -208,12 +261,13 @@ class DualMCSolver(BaseMSBCalibrator):
         res = minimize(fn, self.x, method="L-BFGS-B", jac=True, bounds=bounds,
                        options={"maxiter": 5, "ftol": 1e-11, "gtol": 1e-7})
         self._apply_x(res.x)
+        self.project_martingale()
         self.n_iter += 1
         self.history.append(self.compute_diagnostics())
         self._converged = bool(res.success and self.max_iv_err() < self.iv_tol)
 
     def finalize(self) -> None:
-        self._apply_x(self.x)
+        self.project_martingale()
 
     def calibrate(self, max_iter: Optional[int] = None, verbose: bool = False) -> "DualMCSolver":
         n_max = self.default_iters if max_iter is None else int(max_iter)
@@ -236,8 +290,9 @@ class DualMCSolver(BaseMSBCalibrator):
                 )
 
         res = minimize(fn, self.x, method="L-BFGS-B", jac=True, bounds=bounds, callback=cb,
-                       options={"maxiter": n_max, "ftol": 1e-12, "gtol": 1e-7})
+                       options={"maxiter": n_max, "ftol": 1e-13, "gtol": 1e-9})
         self._apply_x(res.x)
+        self.project_martingale()
         if not self.history:
             self.n_iter = 1
             self.history.append(self.compute_diagnostics())

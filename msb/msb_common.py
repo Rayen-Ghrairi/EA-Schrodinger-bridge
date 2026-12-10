@@ -139,8 +139,11 @@ class SABRGrid:
 
         nu, rho = params.nu, params.rho
         a2 = self.a_flat ** 2
+        # Correction martingale discrète exacte : (0.5 * Dxx - alpha_mart * Dx)(e^x) == 0
+        # à la précision machine en tout nœud intérieur (élimine le biais O(dx^2) sur E[S_T]).
+        alpha_mart = (np.cosh(self.dx) - 1.0) / (self.dx * np.sinh(self.dx))
         L0 = (
-            sparse.diags(0.5 * a2) @ (Dxx - Dx)
+            sparse.diags(a2) @ (0.5 * Dxx - alpha_mart * Dx)
             + sparse.diags(rho * nu * self.a_flat) @ Dxy
             + 0.5 * nu ** 2 * (Dyy - Dy)
         )

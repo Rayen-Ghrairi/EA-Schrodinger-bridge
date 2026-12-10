@@ -110,8 +110,8 @@ class ColeHopfSinkhornPDE(BaseMSBCalibrator):
         # et qu'aucune masse ne s'accumule aux bornes S_min / S_max de la grille.
         slope_lo = max(2.0, float((f[lo] - f[lo + 1]) / g.dx)) if lo + 1 <= hi else 2.0
         slope_hi = max(2.0, float((f[hi] - f[hi - 1]) / g.dx)) if hi - 1 >= lo else 2.0
-        f[:lo] = f[lo] + slope_lo * (g.x_nodes[lo] - g.x_nodes[:lo])
-        f[hi + 1 :] = f[hi] + slope_hi * (g.x_nodes[hi + 1 :] - g.x_nodes[hi])
+        f[:lo] = f[lo] + slope_lo * (g.x[lo] - g.x[:lo])
+        f[hi + 1 :] = f[hi] + slope_hi * (g.x[hi + 1 :] - g.x[hi])
         self.f = np.clip(f - f[g.ix0], -self.max_potential, self.max_potential)
 
         w = self.mass_x * np.exp(-np.clip(self.f - f_old, -50.0, 50.0))
